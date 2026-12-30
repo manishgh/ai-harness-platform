@@ -1,0 +1,6 @@
+apiVersion: v2
+name: ai-harness
+description: Hardened Release 1 Helm chart for the AI Harness Platform (API, Worker, Migration Job, NetworkPolicies, HPA, PDBs).
+type: application
+version: 1.0.0
+appVersion: "1.0.0"

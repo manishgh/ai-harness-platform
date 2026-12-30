@@ -1,0 +1,80 @@
+"""Zero-dependency, fail-closed Python client SDK for AI Harness Platform (Release 1)."""
+
+from __future__ import annotations
+
+from ai_harness_sdk.client import HarnessClient, validate_https_base_url
+from ai_harness_sdk.errors import (
+    HarnessAPIError,
+    HarnessConfigError,
+    HarnessError,
+    HarnessTransportError,
+    HarnessValidationError,
+    redact_sensitive_text,
+    sanitize_error_detail,
+)
+from ai_harness_sdk.strict_json import dumps_bounded_json, loads_strict_object
+from ai_harness_sdk.types import (
+    DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_TIMEOUT_SECONDS,
+    INTERNAL_NOTE_ACTION,
+    KNOWLEDGE_ROUTE,
+    MAX_IDENTIFIER_CHARS,
+    MAX_NOTE_CHARS,
+    MAX_OUTPUT_CHARS,
+    MAX_PROMPT_CHARS,
+    MAX_REASON_CHARS,
+    MAX_REQUEST_BYTES,
+    ActionInspectionResponse,
+    ActionProposalRequest,
+    ActionProposalResponse,
+    ActionReviewRequest,
+    ActionReviewResponse,
+    ActionStatus,
+    ClientConfig,
+    HealthResponse,
+    InferenceRequest,
+    InferenceResponse,
+    ReadinessResponse,
+    ReviewDecision,
+    TokenProvider,
+)
+
+__version__: str = "1.0.0"
+
+__all__ = [
+    "ActionInspectionResponse",
+    "ActionProposalRequest",
+    "ActionProposalResponse",
+    "ActionReviewRequest",
+    "ActionReviewResponse",
+    "ActionStatus",
+    "ClientConfig",
+    "DEFAULT_MAX_RESPONSE_BYTES",
+    "DEFAULT_TIMEOUT_SECONDS",
+    "HarnessAPIError",
+    "HarnessClient",
+    "HarnessConfigError",
+    "HarnessError",
+    "HarnessTransportError",
+    "HarnessValidationError",
+    "HealthResponse",
+    "INTERNAL_NOTE_ACTION",
+    "InferenceRequest",
+    "InferenceResponse",
+    "KNOWLEDGE_ROUTE",
+    "MAX_IDENTIFIER_CHARS",
+    "MAX_NOTE_CHARS",
+    "MAX_OUTPUT_CHARS",
+    "MAX_PROMPT_CHARS",
+    "MAX_REASON_CHARS",
+    "MAX_REQUEST_BYTES",
+    "ReadinessResponse",
+    "ReviewDecision",
+    "TokenProvider",
+    "__version__",
+    "dumps_bounded_json",
+    "loads_strict_object",
+    "redact_sensitive_text",
+    "sanitize_error_detail",
+    "validate_https_base_url",
+]

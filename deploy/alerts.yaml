@@ -1,0 +1,201 @@
+# AI Harness Platform (Release 1) - Prometheus Alert Rules
+#
+# Covers Release 1 operational & safety objectives:
+#   1. Availability SLO burn (99.9% over 30d; counts 5xx + timeouts only;
+#      policy denials are tracked separately and excluded from error budget)
+#   2. Approved action queue age > 60s sustained for 2 minutes
+#   3. Ambiguous `unknown` action receipt persisting > 1 minute (critical page)
+#   4. Transactional audit ledger write failure (critical page)
+#   5. Duplicate / unauthorized write detection & worker dispatch failure spike
+#
+# Telemetry hygiene: labels and annotations contain strictly bounded operational
+# metadata and must never include prompts, raw notes, or credentials.
+
+groups:
+  - name: ai_harness_availability_slo
+    interval: 30s
+    rules:
+      - alert: HarnessAvailabilitySLOFastBurn
+        expr: |
+          (
+            (
+              (sum(rate(harness_http_requests_total{status=~"5..",outcome!="policy_denied"}[1h])) or vector(0))
+              + (sum(rate(harness_http_request_timeouts_total{outcome!="policy_denied"}[1h])) or vector(0))
+            )
+            /
+            clamp_min((sum(rate(harness_http_requests_total{outcome!="policy_denied"}[1h])) or vector(0)), 1e-9)
+          ) > (14.4 * (1 - 0.999))
+          and
+          (
+            (
+              (sum(rate(harness_http_requests_total{status=~"5..",outcome!="policy_denied"}[5m])) or vector(0))
+              + (sum(rate(harness_http_request_timeouts_total{outcome!="policy_denied"}[5m])) or vector(0))
+            )
+            /
+            clamp_min((sum(rate(harness_http_requests_total{outcome!="policy_denied"}[5m])) or vector(0)), 1e-9)
+          ) > (14.4 * (1 - 0.999))
+        for: 2m
+        labels:
+          service: ai-harness
+          component: api
+          severity: critical
+          page: "true"
+          slo: availability
+          slo_target: "99.9"
+          slo_window: "30d"
+        annotations:
+          summary: "AI Harness API fast 99.9% availability SLO error-budget burn (5xx + timeouts)"
+          description: >-
+            5xx responses and request/upstream timeouts (excluding policy denials)
+            exceed the 14.4x multi-window burn rate against the 99.9% 30-day
+            availability objective (>1.44% error ratio across both 1h and 5m windows).
+
+      - alert: HarnessAvailabilitySLOSlowBurn
+        expr: |
+          (
+            (
+              (sum(rate(harness_http_requests_total{status=~"5..",outcome!="policy_denied"}[6h])) or vector(0))
+              + (sum(rate(harness_http_request_timeouts_total{outcome!="policy_denied"}[6h])) or vector(0))
+            )
+            /
+            clamp_min((sum(rate(harness_http_requests_total{outcome!="policy_denied"}[6h])) or vector(0)), 1e-9)
+          ) > (6 * (1 - 0.999))
+          and
+          (
+            (
+              (sum(rate(harness_http_requests_total{status=~"5..",outcome!="policy_denied"}[30m])) or vector(0))
+              + (sum(rate(harness_http_request_timeouts_total{outcome!="policy_denied"}[30m])) or vector(0))
+            )
+            /
+            clamp_min((sum(rate(harness_http_requests_total{outcome!="policy_denied"}[30m])) or vector(0)), 1e-9)
+          ) > (6 * (1 - 0.999))
+        for: 15m
+        labels:
+          service: ai-harness
+          component: api
+          severity: warning
+          page: "false"
+          slo: availability
+          slo_target: "99.9"
+          slo_window: "30d"
+        annotations:
+          summary: "AI Harness API sustained 99.9% availability SLO error-budget burn (5xx + timeouts)"
+          description: >-
+            5xx responses and request/upstream timeouts (excluding policy denials)
+            exceed the 6x multi-window burn rate against the 99.9% 30-day
+            availability objective (>0.6% error ratio across both 6h and 30m windows).
+
+      - alert: HarnessPolicyDenialSpike
+        expr: |
+          (
+            sum(rate(harness_policy_denials_total[10m]))
+            /
+            clamp_min(sum(rate(harness_http_requests_total[10m])), 1e-9)
+          ) > 0.25
+          and sum(increase(harness_policy_denials_total[10m])) >= 20
+        for: 10m
+        labels:
+          service: ai-harness
+          component: policy
+          severity: warning
+          page: "false"
+          slo_exempt: "true"
+        annotations:
+          summary: "Elevated policy denial ratio (tracked separately from availability SLO)"
+          description: >-
+            More than 25% of AI Harness requests over the past 10 minutes were
+            denied by policy evaluation. Policy denials are fail-closed governance
+            decisions and do not count against availability error budget, but spikes
+            may indicate a misconfigured policy bundle or caller drift.
+
+  - name: ai_harness_queue_and_ledger_safety
+    interval: 15s
+    rules:
+      - alert: HarnessActionQueueAgeHigh
+        expr: |
+          max(harness_queue_oldest_ready_age_seconds) > 60
+          or max(harness_queue_oldest_age_seconds) > 60
+        for: 2m
+        labels:
+          service: ai-harness
+          component: worker
+          severity: warning
+          page: "false"
+        annotations:
+          summary: "Approved action queue oldest ready item age > 60s for 2 minutes"
+          description: >-
+            At least one approved action in 'queued' status has waited longer than
+            60 seconds to be claimed and dispatched by harness-worker for 2 minutes.
+            Inspect worker replica health, database contention, and connector latency.
+
+      - alert: HarnessUnknownReceiptPersisting
+        expr: |
+          max(harness_actions_unknown) > 0
+          or max(harness_actions_status_count{status="unknown"}) > 0
+          or max(harness_unknown_receipt_oldest_age_seconds) > 60
+        for: 1m
+        labels:
+          service: ai-harness
+          component: worker
+          severity: critical
+          page: "true"
+        annotations:
+          summary: "Action in ambiguous 'unknown' receipt state persisting > 1 minute"
+          description: >-
+            One or more actions entered 'unknown' status after an ambiguous downstream
+            connector outcome and remained unresolved for over 1 minute. Automatic
+            re-queueing is prohibited to prevent duplicate side effects; reconcile
+            downstream connector receipt before transitioning forward to 'done'.
+
+      - alert: HarnessAuditWriteFailure
+        expr: sum(increase(harness_audit_write_failures_total[5m])) > 0
+        for: 0m
+        labels:
+          service: ai-harness
+          component: ledger
+          severity: critical
+          page: "true"
+        annotations:
+          summary: "Transactional audit ledger write failure detected"
+          description: >-
+            At least one audit_events insert failed in the last 5 minutes. By design,
+            failed audit writes abort the enclosing transaction and block state
+            transitions fail-closed. Investigate PostgreSQL health, permissions,
+            and storage capacity immediately.
+
+      - alert: HarnessDuplicateOrUnauthorizedWriteAttempt
+        expr: |
+          (
+            (sum(increase(harness_duplicate_write_attempts_total[5m])) or vector(0))
+            + (sum(increase(harness_unauthorized_write_attempts_total[5m])) or vector(0))
+          ) > 0
+        for: 0m
+        labels:
+          service: ai-harness
+          component: security
+          severity: critical
+          page: "true"
+        annotations:
+          summary: "Duplicate side-effect guard or unauthorized write boundary triggered"
+          description: >-
+            Detected a blocked duplicate write dispatch attempt, invalid state/role
+            mutation attempt, or unauthorized write request (including daily_write_limit
+            or role-separation enforcement). Verify audit_events for actor_role,
+            action_id, and effect_fingerprint metadata (never inspect raw notes).
+
+      - alert: HarnessWorkerDispatchFailureSpike
+        expr: |
+          sum(increase(harness_worker_dispatch_failures_total[5m])) >= 5
+          or sum(rate(harness_worker_dispatch_failures_total[5m])) > 0.05
+        for: 2m
+        labels:
+          service: ai-harness
+          component: worker
+          severity: warning
+          page: "false"
+        annotations:
+          summary: "Elevated worker connector dispatch failure rate"
+          description: >-
+            harness-worker encountered repeated downstream connector dispatch or
+            mTLS transport failures over the past 5 minutes. Check connector mTLS
+            certificates, egress NetworkPolicy CIDRs, and connector health.

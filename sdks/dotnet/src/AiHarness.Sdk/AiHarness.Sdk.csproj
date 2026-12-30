@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <PackageId>AiHarness.Sdk</PackageId>
+    <Version>1.0.0</Version>
+    <Description>Zero-dependency .NET client SDK for the AI Harness Platform (Release 1) HTTPS API.</Description>
+  </PropertyGroup>
+
+</Project>

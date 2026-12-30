@@ -1,0 +1,12 @@
+# Kustomize Base for rendered AI Harness Platform manifests.
+#
+# Populate 01-base.yaml, 02-migration.yaml, and 03-runtime.yaml from your
+# validated site file using:
+#   harness render-deploy --site deploy/site.staging.yaml --out deploy/kustomize/base
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - 01-base.yaml
+  - 02-migration.yaml
+  - 03-runtime.yaml

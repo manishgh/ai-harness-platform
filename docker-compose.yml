@@ -1,0 +1,202 @@
+# AI Harness Platform (Release 1) - One-Command Local & Staging Stack
+#
+# Starts PostgreSQL 16 (TLS), ephemeral cert/key bootstrapper, idempotent
+# migration job, reference Policy/Inference + Connector mTLS adapters,
+# Harness API (HTTPS :8443 + internal metrics :9109), Harness Worker
+# (metrics :9108), OpenTelemetry Collector (redaction pipeline), and Prometheus
+# (loaded with deploy/alerts.yaml).
+#
+# Usage:
+#   docker compose up --build
+
+services:
+  bootstrap:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: python:3.12-slim-bookworm
+    entrypoint: ["python", "/app/deploy/local/bootstrap_certs.py", "--out", "/bootstrap"]
+    volumes:
+      - harness_bootstrap:/bootstrap
+
+  postgres:
+    image: postgres:16-alpine
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_USER: harness_owner
+      POSTGRES_PASSWORD: local_owner_password
+      POSTGRES_DB: harness
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/bootstrap/pg-server.crt
+      - -c
+      - ssl_key_file=/bootstrap/pg-server.key
+    volumes:
+      - harness_bootstrap:/bootstrap:ro
+      - ./deploy/local/init_pg_roles.sql:/docker-entrypoint-initdb.d/01_roles.sql:ro
+      - harness_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U harness_owner -d harness"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: python:3.12-slim-bookworm
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HARNESS_DATABASE_DSN: postgresql://harness_owner:local_owner_password@postgres:5432/harness?sslmode=verify-full
+      PGSSLROOTCERT: /bootstrap/ca.crt
+      POSTGRES_REQUIRE_TLS: "true"
+    volumes:
+      - harness_bootstrap:/bootstrap:ro
+    command: ["migrate"]
+
+  boundary-policy:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: python:3.12-slim-bookworm
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    entrypoint: ["python", "-m", "harness.adapters.policy_opa"]
+    environment:
+      ADAPTER_BIND_HOST: "0.0.0.0"
+      ADAPTER_BIND_PORT: "8444"
+      ADAPTER_TLS_CERT_FILE: /bootstrap/policy-server.crt
+      ADAPTER_TLS_KEY_FILE: /bootstrap/policy-server.key
+      ADAPTER_TLS_CA_FILE: /bootstrap/ca.crt
+      INFERENCE_PROVIDER: mock
+    volumes:
+      - harness_bootstrap:/bootstrap:ro
+
+  boundary-connector:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: python:3.12-slim-bookworm
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    entrypoint: ["python", "-m", "harness.adapters.connector_helpdesk"]
+    environment:
+      ADAPTER_BIND_HOST: "0.0.0.0"
+      ADAPTER_BIND_PORT: "8445"
+      ADAPTER_TLS_CERT_FILE: /bootstrap/connector-server.crt
+      ADAPTER_TLS_KEY_FILE: /bootstrap/connector-server.key
+      ADAPTER_TLS_CA_FILE: /bootstrap/ca.crt
+      CONNECTOR_RECEIPT_DB: /tmp/connector_receipts.sqlite3
+      HELPDESK_BACKEND: mock
+    volumes:
+      - harness_bootstrap:/bootstrap:ro
+
+  api:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: python:3.12-slim-bookworm
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      boundary-policy:
+        condition: service_started
+    ports:
+      - "8443:8443"
+      - "9109:9109"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        export JWT_TRUSTED_PUBLIC_KEYS_JSON="$(cat /bootstrap/jwks_map.json)"
+        export ENCRYPTION_KEY_B64="$(cat /bootstrap/enc_key.b64)"
+        exec harness api
+    environment:
+      HARNESS_DATABASE_DSN: postgresql://harness_api:local_api_password@postgres:5432/harness?sslmode=verify-full
+      PGSSLROOTCERT: /bootstrap/ca.crt
+      POSTGRES_REQUIRE_TLS: "true"
+      JWT_ISSUER: https://idp.local.internal
+      JWT_AUDIENCE: ai-harness-api
+      JWT_MAX_LIFETIME_SECONDS: "300"
+      POLICY_BASE_URL: https://boundary-policy:8444
+      INFERENCE_BASE_URL: https://boundary-policy:8444
+      MTLS_CA_FILE: /bootstrap/ca.crt
+      MTLS_CERT_FILE: /bootstrap/api-client.crt
+      MTLS_KEY_FILE: /bootstrap/api-client.key
+      API_TLS_CERT_FILE: /bootstrap/api-server.crt
+      API_TLS_KEY_FILE: /bootstrap/api-server.key
+      API_BIND_HOST: "0.0.0.0"
+      API_BIND_PORT: "8443"
+      API_METRICS_HOST: "0.0.0.0"
+      API_METRICS_PORT: "9109"
+      ENCRYPTION_KEY_ID: local-k1
+      DAILY_INFERENCE_LIMIT: "1000"
+      CACHE_CAPACITY: "0"
+    volumes:
+      - harness_bootstrap:/bootstrap:ro
+
+  worker:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: python:3.12-slim-bookworm
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      boundary-connector:
+        condition: service_started
+    ports:
+      - "9108:9108"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        export ENCRYPTION_KEY_B64="$(cat /bootstrap/enc_key.b64)"
+        exec harness worker
+    environment:
+      WORKER_ID: local-worker-1
+      HARNESS_DATABASE_DSN: postgresql://harness_worker:local_worker_password@postgres:5432/harness?sslmode=verify-full
+      PGSSLROOTCERT: /bootstrap/ca.crt
+      POSTGRES_REQUIRE_TLS: "true"
+      CONNECTOR_BASE_URL: https://boundary-connector:8445
+      MTLS_CA_FILE: /bootstrap/ca.crt
+      MTLS_CERT_FILE: /bootstrap/worker-client.crt
+      MTLS_KEY_FILE: /bootstrap/worker-client.key
+      ENCRYPTION_KEY_ID: local-k1
+      DAILY_WRITE_LIMIT: "100"
+      WORKER_METRICS_HOST: "0.0.0.0"
+      WORKER_METRICS_PORT: "9108"
+    volumes:
+      - harness_bootstrap:/bootstrap:ro
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.120.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./deploy/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    depends_on:
+      - api
+      - worker
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/local/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts.yaml:/etc/prometheus/alerts.yaml:ro
+
+volumes:
+  harness_bootstrap:
+  harness_pgdata:

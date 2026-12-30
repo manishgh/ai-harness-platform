@@ -1,0 +1,78 @@
+# Safe Release 1 defaults (writes and exact response cache disabled by default).
+# Replace image.digest, endpoints, CIDRs, and secret names in your site values file.
+
+image:
+  repository: registry.example.invalid/platform/ai-harness
+  digest: sha256:REPLACE_ME
+  pullPolicy: IfNotPresent
+
+limits:
+  dailyWriteLimit: 0
+  dailyInferenceLimit: 1000
+  cacheCapacity: 0
+  cacheTtlSeconds: 30
+  jwtMaxLifetimeSeconds: 300
+
+endpoints:
+  policyBaseUrl: https://policy.example.invalid
+  inferenceBaseUrl: https://inference.example.invalid
+  connectorBaseUrl: https://connector.example.invalid
+
+postgres:
+  host: db.example.invalid
+  port: 5432
+  db: harness
+  sslmode: verify-full
+  connectTimeoutSeconds: 3
+  statementTimeoutMs: 5000
+  lockTimeoutMs: 2000
+  idleInTxTimeoutMs: 10000
+  poolMinSize: 2
+  poolMaxSize: 10
+
+secrets:
+  api: harness-api-secrets
+  worker: harness-worker-secrets
+  migration: harness-migration-secrets
+  apiTls: harness-api-tls
+  workerTls: harness-worker-tls
+  dbCa: harness-db-ca
+
+network:
+  databaseCidrs:
+    - 10.20.0.10/32
+  policyInferenceCidrs:
+    - 10.20.1.10/32
+  connectorCidrs:
+    - 10.20.2.10/32
+  gatewaySelector:
+    namespace: ingress-gateway
+    matchLabels:
+      app.kubernetes.io/name: internal-gateway
+  metricsSelector:
+    namespace: monitoring
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+
+api:
+  minReplicas: 3
+  maxReplicas: 12
+  cpuTargetUtilizationPercentage: 65
+  port: 8443
+  metricsPort: 9109
+  pdbMinAvailable: 2
+
+worker:
+  replicas: 3
+  metricsPort: 9108
+  pdbMinAvailable: 2
+  pollIntervalSeconds: "0.5"
+  staleSendingSeconds: 90
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi

@@ -1,0 +1,62 @@
+# AI Harness Platform (Release 1) - Safe Example Site Configuration
+#
+# Fail-closed template: `harness.deploy_render` intentionally refuses to render
+# this file unmodified until every placeholder (`*.example.invalid`, `REPLACE_ME`)
+# is replaced with approved site-specific endpoints, hosts, CIDRs, and an
+# immutable `@sha256:<64-lowercase-hex>` image digest.
+
+namespace: ai-harness
+image: registry.example.invalid/platform/ai-harness@sha256:REPLACE_ME
+
+# Safe starting rollout state (writes and response cache disabled by default)
+daily_write_limit: 0
+cache_capacity: 0
+daily_inference_limit: 1000
+jwt_max_lifetime_seconds: 300
+
+# Mutual-TLS HTTPS upstream boundaries (plain http:// is rejected)
+policy_base_url: https://policy.example.invalid
+inference_base_url: https://inference.example.invalid
+connector_base_url: https://connector.example.invalid
+
+# PostgreSQL connection settings (verify-full / verify-ca mandatory)
+postgres_host: db.example.invalid
+postgres_port: 5432
+postgres_db: harness
+postgres_sslmode: verify-full
+postgres_connect_timeout: 3
+postgres_statement_timeout_ms: 5000
+
+# Distinct role-separated Kubernetes Secret references (never shared across roles)
+api_secret_name: harness-api-secrets
+worker_secret_name: harness-worker-secrets
+migration_secret_name: harness-migration-secrets
+api_tls_secret_name: harness-api-tls
+worker_tls_secret_name: harness-worker-tls
+
+# Explicit egress boundary CIDRs (replace example /32 blocks with site-approved CIDRs; 0.0.0.0/0 and ::/0 rejected)
+database_cidrs:
+  - 10.20.0.10/32
+policy_inference_cidrs:
+  - 10.20.1.10/32
+  - 10.20.1.11/32
+connector_cidrs:
+  - 10.20.2.10/32
+
+# Ingress peer selectors enforced by role-specific NetworkPolicies
+gateway_selector:
+  namespace: ingress-gateway
+  matchLabels:
+    app.kubernetes.io/name: internal-gateway
+
+metrics_selector:
+  namespace: monitoring
+  matchLabels:
+    app.kubernetes.io/name: prometheus
+
+# Multi-zone high-availability sizing, HPA bounds, and disruption budgets
+api_min_replicas: 3
+api_max_replicas: 12
+api_cpu_target_percent: 65
+worker_replicas: 3
+pdb_min_available: 2

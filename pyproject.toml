@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-harness-platform"
+version = "1.0.0"
+description = "AI Harness Platform (Release 1) - Fail-closed AI inference and governed action execution harness"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "httpx>=0.28",
+    "cryptography>=44.0",
+    "PyJWT>=2.10",
+    "pydantic>=2.10",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+postgres = [
+    "psycopg[binary,pool]>=3.2",
+]
+dev = [
+    "pytest>=8.3",
+]
+
+[project.scripts]
+harness = "harness.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
