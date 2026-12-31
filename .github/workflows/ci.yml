@@ -72,7 +72,7 @@ jobs:
             -c ssl_key_file=/var/lib/postgresql/server.key
           ready=0
           for i in $(seq 1 30); do
-            if docker exec harness-pg pg_isready -U harness_owner -d harness; then
+            if docker exec harness-pg pg_isready -h 127.0.0.1 -p 5432 -U harness_owner -d harness; then
               ready=1
               break
             fi

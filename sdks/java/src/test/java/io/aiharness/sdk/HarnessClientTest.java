@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.KeyManagerFactory;
@@ -398,7 +399,8 @@ public final class HarnessClientTest {
                 exchange.close();
             });
 
-            server.setExecutor(Executors.newFixedThreadPool(2));
+            ExecutorService serverExecutor = Executors.newFixedThreadPool(2);
+            server.setExecutor(serverExecutor);
             server.start();
             try {
                 int port = server.getAddress().getPort();
@@ -498,6 +500,7 @@ public final class HarnessClientTest {
                 passed++;
             } finally {
                 server.stop(0);
+                serverExecutor.shutdownNow();
             }
         } finally {
             Files.deleteIfExists(keystorePath);
