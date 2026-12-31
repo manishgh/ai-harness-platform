@@ -620,10 +620,13 @@ def create_app(
 
     app = FastAPI(
         title="AI Harness Platform API",
-        version="1.0.0",
+        version="2.0.0",
         description=(
-            "Release 1 shared HTTPS API for governed AI inference (knowledge.v1) "
-            "and independently reviewed write actions (helpdesk.internal_note.v1)."
+            "Shared HTTPS governance API for plain LLM applications and tool-using AI agents: "
+            "policy-checked inference across any LLM provider (POST /v1/inference), independently "
+            "reviewed write actions with Ed25519 custody (POST /v1/actions, GET /v1/actions, "
+            "POST /v1/actions/{action_id}/reviews, POST /v1/actions/{action_id}/resolve), "
+            "paged append-only audit events (GET /v1/audit-events), and stateless MCP (POST /mcp)."
         ),
         docs_url=None,
         redoc_url=None,

@@ -225,6 +225,42 @@ def test_reference_boundary_adapters_and_reviewer_ui(tmp_path: Path, rsa_keys, m
     )
     assert bad_inf.status_code == 403
 
+    # 1b. Provider-agnostic inference adapters: Gemini (header key, never in URL) & OpenAI-compatible gateway
+    from harness.adapters.policy_opa import GeminiInferenceProvider, OpenAIInferenceProvider
+
+    def _gemini_handler(req: httpx.Request) -> httpx.Response:
+        assert req.headers.get("x-goog-api-key") == "gem-secret-key"
+        assert "gem-secret-key" not in str(req.url)
+        assert req.url.path.endswith("/models/gemini-2.5-pro:generateContent")
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "Gemini governed answer"}]}}]},
+        )
+
+    gem = GeminiInferenceProvider("gem-secret-key", transport=httpx.MockTransport(_gemini_handler))
+    gem_resp = gem.generate(
+        {"provider": "gemini", "model": "gemini-2.5-pro", "region": "global", "prompt": "Hi"}
+    )
+    assert gem_resp.output == "Gemini governed answer"
+
+    def _oai_compat_handler(req: httpx.Request) -> httpx.Response:
+        assert str(req.url) == "https://llm-gateway.corp.internal/v1/chat/completions"
+        assert req.headers.get("Authorization") == "Bearer compat-key"
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Self-hosted vLLM governed answer"}}]},
+        )
+
+    compat = OpenAIInferenceProvider(
+        "compat-key",
+        base_url="https://llm-gateway.corp.internal/v1",
+        transport=httpx.MockTransport(_oai_compat_handler),
+    )
+    compat_resp = compat.generate(
+        {"provider": "vllm", "model": "llama-3.3-70b", "region": "eu-west-1", "prompt": "Hi"}
+    )
+    assert compat_resp.output == "Self-hosted vLLM governed answer"
+
     # 2. Propose action, then inspect & approve through LocalReviewerUIServer
     prop = api_tc.post(
         "/v1/actions",

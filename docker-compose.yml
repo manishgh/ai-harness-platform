@@ -77,7 +77,7 @@ services:
       ADAPTER_TLS_CERT_FILE: /bootstrap/policy-server.crt
       ADAPTER_TLS_KEY_FILE: /bootstrap/policy-server.key
       ADAPTER_TLS_CA_FILE: /bootstrap/ca.crt
-      INFERENCE_PROVIDER: mock
+      INFERENCE_PROVIDER: mock # supports: mock | openai | anthropic | gemini | vertex | openai_compatible
     volumes:
       - harness_bootstrap:/bootstrap:ro
     healthcheck:

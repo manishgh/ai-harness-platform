@@ -91,7 +91,19 @@ const reviewed = await reviewerClient.reviewAction(inspected.action_id, {
 console.log(reviewed.status, reviewed.reviewed_at);
 ```
 
-### 5. Liveness & Readiness Probes (`GET /healthz`, `GET /readyz`)
+### 5. Release 2: Reviewer Inbox, Dual-Control Resolution & Audit Events
+
+```ts
+const inbox = await reviewerClient.listActions({ status: "pending", limit: 25 });
+const resolved = await operator2Client.resolveManualAction(actionId, {
+  outcome: "confirmed_not_applied",
+  effect_fingerprint: fingerprint,
+  resolution_note: "Verified absent in downstream system.",
+});
+const auditPage = await reviewerClient.listAuditEvents({ since_event_id: 0, limit: 100 });
+```
+
+### 6. Liveness & Readiness Probes (`GET /healthz`, `GET /readyz`)
 
 ```ts
 const liveness = await actorClient.healthz();

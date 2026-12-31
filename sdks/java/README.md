@@ -1,6 +1,6 @@
 # AI Harness Java 21 SDK (`io.aiharness:ai-harness-sdk`)
 
-Hardened, **zero-external-dependency** Java 21 client SDK for the AI Harness Platform (Release 1).
+Hardened, **zero-external-dependency** Java 21 client SDK for the AI Harness Platform (supports plain LLM apps via `infer`, plus governed write proposals, Reviewer Inbox `listActions`, `inspectAction`, `reviewAction`, dual-control `resolveManualAction`, and paged `listAuditEvents`).
 
 ## Security & Protocol Guarantees
 

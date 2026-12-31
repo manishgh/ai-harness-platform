@@ -111,6 +111,10 @@ static ValueTask<string> MintShortLivedRs256JwtAsync(string subject, Cancellatio
 
 ---
 
+## Release 2 Endpoints
+
+Use `ListActionsAsync(new ListActionsOptions(Status: ActionStatus.Pending, Limit: 25))` for the keyset-paginated Reviewer Inbox (zero decrypted notes), `ResolveManualActionAsync(actionId, new ActionResolveRequest(ManualResolutionOutcome.ConfirmedNotApplied, fingerprint, note))` for dual-control manual resolution, and `ListAuditEventsAsync(new ListAuditEventsOptions(Limit: 100))` for tenant-scoped audit logs.
+
 ## Building & Running the Zero-NuGet Test Suite
 
 ```powershell

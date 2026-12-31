@@ -1,4 +1,4 @@
-"""Reference Policy & Inference Boundary Service (OPA/Rego + OpenAI/Anthropic/Vertex/Mock).
+"""Reference Policy & Inference Boundary Service (OPA/Rego + OpenAI/Anthropic/Gemini/Vertex/OpenAI-Compatible/Mock).
 
 Implements the exact customer boundary HTTPS contract from docs/integration.md:
   - POST /v1/policy/authorize
@@ -239,15 +239,22 @@ class DeterministicMockProvider:
 
 
 class OpenAIInferenceProvider:
-    """HTTPS adapter calling OpenAI Chat Completions API (no automatic retries)."""
+    """HTTPS adapter calling OpenAI or any OpenAI-compatible Chat Completions API (no retries)."""
 
-    def __init__(self, api_key: str, *, base_url: str = "https://api.openai.com/v1") -> None:
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        base_url: str = "https://api.openai.com/v1",
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
         self._api_key = api_key
         self._client = httpx.Client(
             base_url=validate_https_url(base_url, "openai_base_url"),
             timeout=httpx.Timeout(connect=3.0, read=20.0, write=5.0, pool=3.0),
             follow_redirects=False,
             trust_env=False,
+            transport=transport,
         )
 
     def generate(self, payload: dict[str, Any]) -> InferenceGenerateResponse:
@@ -265,6 +272,44 @@ class OpenAIInferenceProvider:
             output=str(text),
             provider=str(payload["provider"]),
             model=str(payload["model"]),
+            region=str(payload["region"]),
+        )
+
+
+class GeminiInferenceProvider:
+    """HTTPS adapter calling Google Gemini generateContent API with header-based auth (no retries)."""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._api_key = api_key
+        self._client = httpx.Client(
+            base_url=validate_https_url(base_url, "gemini_base_url"),
+            timeout=httpx.Timeout(connect=3.0, read=20.0, write=5.0, pool=3.0),
+            follow_redirects=False,
+            trust_env=False,
+            transport=transport,
+        )
+
+    def generate(self, payload: dict[str, Any]) -> InferenceGenerateResponse:
+        model = str(payload.get("model", ""))
+        if not _VERTEX_MODEL_RE.fullmatch(model):
+            raise ValueError("Invalid Gemini model identifier")
+        r = self._client.post(
+            f"/models/{model}:generateContent",
+            headers={"x-goog-api-key": self._api_key},
+            json={"contents": [{"role": "user", "parts": [{"text": payload["prompt"]}]}]},
+        )
+        r.raise_for_status()
+        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        return InferenceGenerateResponse(
+            output=str(text),
+            provider=str(payload["provider"]),
+            model=model,
             region=str(payload["region"]),
         )
 
@@ -430,10 +475,23 @@ def main() -> None:
         else StaticRulePolicyEvaluator()
     )
     provider_kind = os.environ.get("INFERENCE_PROVIDER", "mock").strip().lower()
-    if provider_kind == "openai":
-        provider: InferenceProvider = OpenAIInferenceProvider(os.environ["OPENAI_API_KEY"])
+    if provider_kind in ("openai", "openai_compatible"):
+        api_key = os.environ.get("OPENAI_API_KEY") or os.environ["LLM_API_KEY"]
+        base_url = (
+            os.environ.get("OPENAI_BASE_URL")
+            or os.environ.get("LLM_BASE_URL")
+            or "https://api.openai.com/v1"
+        )
+        provider: InferenceProvider = OpenAIInferenceProvider(api_key, base_url=base_url)
     elif provider_kind == "anthropic":
-        provider = AnthropicInferenceProvider(os.environ["ANTHROPIC_API_KEY"])
+        base_url = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com/v1"
+        provider = AnthropicInferenceProvider(os.environ["ANTHROPIC_API_KEY"], base_url=base_url)
+    elif provider_kind == "gemini":
+        base_url = (
+            os.environ.get("GEMINI_BASE_URL")
+            or "https://generativelanguage.googleapis.com/v1beta"
+        )
+        provider = GeminiInferenceProvider(os.environ["GEMINI_API_KEY"], base_url=base_url)
     elif provider_kind == "vertex":
         provider = VertexAIInferenceProvider(
             project_id=os.environ["VERTEX_PROJECT_ID"],

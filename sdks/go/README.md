@@ -136,6 +136,16 @@ func main() {
 		return
 	}
 	fmt.Printf("Reviewed ActionID=%s Status=%s Reviewer=%s\n", revResp.ActionID, revResp.Status, revResp.Reviewer)
+
+	// 5. Release 2: Reviewer Inbox, Dual-Control Manual Resolution & Paged Audit Events
+	inbox, err := reviewerClient.ListActions(ctx, &harness.ListActionsOptions{Status: harness.StatusPending, Limit: 25})
+	if err == nil {
+		fmt.Printf("Pending inbox items=%d\n", len(inbox.Items))
+	}
+	auditPage, err := reviewerClient.ListAuditEvents(ctx, &harness.ListAuditEventsOptions{Limit: 100})
+	if err == nil {
+		fmt.Printf("Audit events=%d\n", len(auditPage.Items))
+	}
 }
 
 func handleError(err error) {

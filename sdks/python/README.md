@@ -1,6 +1,6 @@
 # `ai-harness-sdk` — Python Client SDK
 
-Production-grade, **zero-external-runtime-dependency** Python client SDK for the **AI Harness Platform (Release 1)** HTTPS API.
+Production-grade, **zero-external-runtime-dependency** Python client SDK for the **AI Harness Platform** HTTPS API (supports plain LLM apps via `infer()` as well as tool-using agents via `propose_action()`, `list_actions()`, `inspect_action()`, `review_action()`, `resolve_manual_action()`, and `list_audit_events()`).
 
 Built exclusively on the Python 3.12+ standard library (`http.client`, `ssl`, `socket`, `json`, `urllib.parse`, `dataclasses`, `enum`, `typing`) with 100% schema fidelity to `docs/openapi.json`.
 
