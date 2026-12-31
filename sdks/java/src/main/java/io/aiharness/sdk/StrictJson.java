@@ -21,7 +21,7 @@ import java.util.Set;
 /**
  * Strict RFC 8259 UTF-8 JSON parser and bounded serializer enforcing byte caps,
  * BOM rejection, strict UTF-8 validity, duplicate object key rejection at every
- * nesting depth (including {@code \uXXXX} escaped equivalents), nesting depth cap (64),
+ * nesting depth (including Unicode-escaped equivalents), nesting depth cap (64),
  * and zero trailing tokens.
  */
 public final class StrictJson {
