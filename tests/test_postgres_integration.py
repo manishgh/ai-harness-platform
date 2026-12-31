@@ -25,7 +25,7 @@ import uuid
 
 import pytest
 
-from harness.audit_ops import LocalWORMArchive, export_audit_batch
+from harness.audit_ops import LocalWormDirectorySink, export_audit_batch
 from harness.config import DatabaseConfig
 from harness.crypto import (
     Ed25519ApprovalSigner,
@@ -127,7 +127,7 @@ def test_postgres_worm_export_never_skips_out_of_order_commits(tmp_path) -> None
     apply_migrations(mig_cfg)
 
     tenant = f"worm-race-{uuid.uuid4().hex[:8]}"
-    archive = LocalWORMArchive(tmp_path / "worm")
+    archive = LocalWormDirectorySink(tmp_path / "worm")
 
     # Baseline watermark before our concurrent transactions
     api_ledger = Ledger(DatabaseConfig(dsn=PG_API_DSN, role="api", require_tls=True, allow_sqlite=False))
@@ -172,7 +172,7 @@ def test_postgres_worm_export_never_skips_out_of_order_commits(tmp_path) -> None
 
             manifest = export_audit_batch(api_ledger, archive, since_event_id=id_a - 1, limit=500)
             assert manifest is not None
-            assert manifest.last_event_id >= id_b
+            assert manifest.max_event_id >= id_b
         finally:
             conn_a.close()
             conn_b.close()
