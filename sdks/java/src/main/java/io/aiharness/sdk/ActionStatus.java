@@ -11,7 +11,9 @@ public enum ActionStatus {
     SENDING("sending"),
     DONE("done"),
     BLOCKED("blocked"),
-    UNKNOWN("unknown");
+    UNKNOWN("unknown"),
+    MANUAL("manual"),
+    RESOLVED_NOT_APPLIED("resolved_not_applied");
 
     private final String wireValue;
 
@@ -36,6 +38,8 @@ public enum ActionStatus {
             case "done" -> DONE;
             case "blocked" -> BLOCKED;
             case "unknown" -> UNKNOWN;
+            case "manual" -> MANUAL;
+            case "resolved_not_applied" -> RESOLVED_NOT_APPLIED;
             default -> throw new HarnessValidationException("Unrecognized action status.", "status");
         };
     }
@@ -45,7 +49,7 @@ public enum ActionStatus {
             return false;
         }
         return switch (wireValue) {
-            case "pending", "rejected", "expired", "queued", "sending", "done", "blocked", "unknown" -> true;
+            case "pending", "rejected", "expired", "queued", "sending", "done", "blocked", "unknown", "manual", "resolved_not_applied" -> true;
             default -> false;
         };
     }

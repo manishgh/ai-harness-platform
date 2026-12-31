@@ -12,6 +12,8 @@ limits:
   cacheCapacity: 0
   cacheTtlSeconds: 30
   jwtMaxLifetimeSeconds: 300
+  reviewWindowSeconds: 900
+  dispatchWindowSeconds: 1800
 
 endpoints:
   policyBaseUrl: https://policy.example.invalid
@@ -71,6 +73,15 @@ worker:
   pdbMinAvailable: 2
   pollIntervalSeconds: "0.5"
   staleSendingSeconds: 90
+  concurrency: 6
+  maxWritesPerSecond: 0
+  listenNotifications: true
+  hpa:
+    enabled: false
+    minReplicas: 3
+    maxReplicas: 10
+    targetInflightAverageValue: "4"
+    targetDispatchableAgeSeconds: "30"
 
 resources:
   requests:

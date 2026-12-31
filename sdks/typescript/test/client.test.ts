@@ -1189,4 +1189,178 @@ describe("AI Harness TypeScript SDK (Release 1)", () => {
       client.close();
     });
   });
+
+  describe("7. Release 2: Reviewer Inbox, Dual-Control Resolution & Audit Events", () => {
+    it("supports listActions, resolveManualAction, and listAuditEvents with fail-closed validation", async () => {
+      const secretResNote = "CONFIDENTIAL_RESOLUTION_EVIDENCE_771";
+      const secretToken = "rs256.jwt.release2_secret";
+      let leakNoteInInbox = false;
+
+      activeHandler = (req, res, rawBody) => {
+        const url = new URL(req.url ?? "/", baseUrl);
+        if (req.method === "GET" && url.pathname === "/v1/actions") {
+          const item: Record<string, unknown> = {
+            action_id: "act_manual_ts_1",
+            idempotency_key: "idem_m_ts_1",
+            status: "manual",
+            action_type: INTERNAL_NOTE_ACTION,
+            target_id: "ticket_88",
+            ticket_revision: "rev_4",
+            actor: "agent-ts",
+            reviewer: "rev-ts",
+            policy_version: "pv_2",
+            effect_fingerprint: "sha256:ts1234",
+            receipt_id: null,
+            reason: "reconciliation_inconclusive_escalated_to_manual",
+            reconcile_attempts: 4,
+            manual_resolver_1: "op-1",
+            manual_resolver_2: null,
+            expires_at: "2026-12-31T01:15:00Z",
+            dispatch_expires_at: "2026-12-31T01:30:00Z",
+            created_at: "2026-12-31T01:00:00Z",
+            updated_at: "2026-12-31T01:05:00Z",
+          };
+          if (leakNoteInInbox) {
+            item["note"] = "LEAKED_NOTE";
+          }
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          });
+          res.end(JSON.stringify({ items: [item], next_cursor: "cur_ts_2" }));
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/v1/actions/act_manual_ts_1/resolve") {
+          const parsed = JSON.parse(rawBody.toString("utf8")) as Record<string, unknown>;
+          if (parsed["outcome"] === "confirmed_not_applied") {
+            res.writeHead(200, {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+            });
+            res.end(
+              JSON.stringify({
+                action_id: "act_manual_ts_1",
+                status: "resolved_not_applied",
+                manual_resolver_1: "op-1",
+                manual_resolver_2: "op-2",
+                receipt_id: null,
+                resolution_note: parsed["resolution_note"],
+                awaiting_second_operator: false,
+                updated_at: "2026-12-31T01:10:00Z",
+              }),
+            );
+            return;
+          }
+          res.writeHead(403, {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          });
+          res.end(
+            JSON.stringify({
+              error: "dual_control_violation",
+              detail: `Rejected ${secretResNote} with ${secretToken}`,
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/v1/audit-events") {
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          });
+          res.end(
+            JSON.stringify({
+              items: [
+                {
+                  event_id: 99,
+                  event_uuid: "evt_99",
+                  occurred_at: "2026-12-31T01:10:00Z",
+                  tenant: "tenant_a",
+                  actor_role: "api",
+                  event_type: "action.manual_resolved",
+                  run_id: null,
+                  action_id: "act_manual_ts_1",
+                  subject: "op-2",
+                  policy_version: "pv_2",
+                  effect_fingerprint: "sha256:ts1234",
+                  outcome: "resolved_not_applied",
+                  metadata: { resolver_1: "op-1", resolver_2: "op-2" },
+                },
+              ],
+              next_since_event_id: 99,
+            }),
+          );
+          return;
+        }
+
+        res.writeHead(404, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ error: "not_found", detail: "Not found" }));
+      };
+
+      const client = new HarnessClient({
+        baseUrl,
+        getToken: () => secretToken,
+        ca: pki.caCertPem,
+      });
+
+      // 1. Paginated Reviewer Inbox
+      const inbox = await client.listActions({ status: "manual", limit: 25, cursor: "cur_1" });
+      assert.equal(inbox.items.length, 1);
+      assert.equal(inbox.items[0]?.status, "manual");
+      assert.equal(inbox.items[0]?.reconcile_attempts, 4);
+      assert.equal(inbox.items[0]?.dispatch_expires_at, "2026-12-31T01:30:00Z");
+      assert.equal(inbox.next_cursor, "cur_ts_2");
+
+      // Fail closed if server leaks 'note' in list response
+      leakNoteInInbox = true;
+      await assert.rejects(() => client.listActions({ status: "manual" }), HarnessTransportError);
+      leakNoteInInbox = false;
+
+      // Client-side limit validation
+      await assert.rejects(() => client.listActions({ limit: 201 }), HarnessValidationError);
+
+      // 2. Dual-control resolution
+      const resolved = await client.resolveManualAction("act_manual_ts_1", {
+        outcome: "confirmed_not_applied",
+        effect_fingerprint: "sha256:ts1234",
+        resolution_note: secretResNote,
+      });
+      assert.equal(resolved.status, "resolved_not_applied");
+      assert.equal(resolved.awaiting_second_operator, false);
+      assert.equal(resolved.manual_resolver_2, "op-2");
+
+      // Error redacts resolution_note and JWT
+      await assert.rejects(
+        () =>
+          client.resolveManualAction("act_manual_ts_1", {
+            outcome: "confirmed_applied",
+            effect_fingerprint: "sha256:ts1234",
+            receipt_id: "rcpt_ts_1",
+            resolution_note: secretResNote,
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof HarnessAPIError);
+          assert.equal(err.statusCode, 403);
+          const combined = `${err.message} ${JSON.stringify(err.detail)}`;
+          assert.equal(combined.includes(secretResNote), false);
+          assert.equal(combined.includes(secretToken), false);
+          return true;
+        },
+      );
+
+      // 3. Paged audit events
+      const auditPage = await client.listAuditEvents({
+        since_event_id: 10,
+        limit: 50,
+        action_id: "act_manual_ts_1",
+      });
+      assert.equal(auditPage.items.length, 1);
+      assert.equal(auditPage.items[0]?.event_id, 99);
+      assert.equal(auditPage.next_since_event_id, 99);
+
+      client.close();
+    });
+  });
 });

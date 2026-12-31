@@ -31,7 +31,7 @@ from typing import Any, TypeVar
 import uuid
 
 import anyio
-from fastapi import Depends, FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -39,8 +39,16 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from harness.auth import AuthError, JWTAuthenticator, Principal, extract_bearer_token
 from harness.cache import BoundedExactCache, CachedInference
 from harness.config import APIConfig, ConfigError
-from harness.crypto import CryptoError, NoteCipher, build_note_aad, compute_effect_fingerprint
+from harness.crypto import (
+    ApprovalSigner,
+    CryptoError,
+    Ed25519ApprovalSigner,
+    NoteCipher,
+    build_note_aad,
+    compute_effect_fingerprint,
+)
 from harness.ledger import (
+    ActionRecord,
     AuditWriteError,
     ConflictError,
     Ledger,
@@ -51,12 +59,20 @@ from harness.ledger import (
     format_utc_timestamp,
 )
 from harness.logging_utils import configure_structured_logging, log_event
+from harness.mcp import build_oauth_protected_resource_metadata, handle_mcp_jsonrpc
 from harness.models import (
     ActionInspectionResponse,
+    ActionListResponse,
     ActionProposalRequest,
     ActionProposalResponse,
+    ActionResolveRequest,
+    ActionResolveResponse,
     ActionReviewRequest,
     ActionReviewResponse,
+    ActionStatus,
+    ActionSummaryItem,
+    AuditEventItem,
+    AuditEventListResponse,
     InferenceRequest,
     InferenceResponse,
 )
@@ -76,15 +92,21 @@ class _BodyTooLargeError(Exception):
 
 
 def _normalize_metrics_route(path: str) -> str:
-    """Map concrete /v1/* paths onto bounded Prometheus route labels (zero high-cardinality IDs)."""
+    """Map concrete /v1/* and /mcp paths onto bounded Prometheus route labels (zero high-cardinality IDs)."""
     if path == "/v1/inference":
         return "/v1/inference"
     if path == "/v1/actions":
         return "/v1/actions"
+    if path == "/v1/audit-events":
+        return "/v1/audit-events"
+    if path == "/mcp":
+        return "/mcp"
     if path.startswith("/v1/actions/"):
         rest = path[len("/v1/actions/") :]
         if rest.endswith("/reviews") and "/" not in rest[: -len("/reviews")]:
             return "/v1/actions/{action_id}/reviews"
+        if rest.endswith("/resolve") and "/" not in rest[: -len("/resolve")]:
+            return "/v1/actions/{action_id}/resolve"
         if "/" not in rest:
             return "/v1/actions/{action_id}"
     return "/v1/other"
@@ -105,7 +127,7 @@ class StrictRequestGuardMiddleware:
         self._telemetry = telemetry
 
     def _record_middleware_error(self, path: str, status_code: int) -> None:
-        if self._telemetry is not None and path.startswith("/v1/"):
+        if self._telemetry is not None and (path.startswith("/v1/") or path == "/mcp"):
             self._telemetry.record_http(_normalize_metrics_route(path), status_code, "client_error")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -114,7 +136,7 @@ class StrictRequestGuardMiddleware:
             return
 
         path: str = scope.get("path", "")
-        is_protected = path.startswith("/v1/")
+        is_protected = path.startswith("/v1/") or path == "/mcp"
 
         if is_protected:
             # Check declared Content-Length headers up front (rejecting ambiguous duplicates too)
@@ -507,12 +529,17 @@ def _attach_openapi_contract(app: FastAPI) -> None:
                 "ActionReviewRequest",
                 ActionReviewRequest,
             ),
+            ("/v1/actions/{action_id}/resolve", "post"): (
+                "ActionResolveRequest",
+                ActionResolveRequest,
+            ),
         }
 
         for model_name, model_cls in (
             ("InferenceRequest", InferenceRequest),
             ("ActionProposalRequest", ActionProposalRequest),
             ("ActionReviewRequest", ActionReviewRequest),
+            ("ActionResolveRequest", ActionResolveRequest),
         ):
             model_schema = model_cls.model_json_schema(ref_template="#/components/schemas/{model}")
             defs = model_schema.pop("$defs", None)
@@ -534,7 +561,7 @@ def _attach_openapi_contract(app: FastAPI) -> None:
                 }
 
         for path_key, path_item in paths.items():
-            if path_key.startswith("/v1/") and isinstance(path_item, dict):
+            if (path_key.startswith("/v1/") or path_key == "/mcp") and isinstance(path_item, dict):
                 for method_name, op in path_item.items():
                     if method_name in {"get", "post", "put", "patch", "delete"} and isinstance(op, dict):
                         op["security"] = [{"BearerRS256": []}]
@@ -555,9 +582,10 @@ def create_app(
     ledger: Ledger | None = None,
     policy_client: PolicyInferenceClient | None = None,
     cache: BoundedExactCache | None = None,
+    approval_signer: ApprovalSigner | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
-    """Construct the hardened Release 1 FastAPI application."""
+    """Construct the hardened FastAPI application (Release 1 + Release 2)."""
     if not isinstance(config, APIConfig):
         raise ConfigError("create_app requires an APIConfig instance")
 
@@ -570,6 +598,12 @@ def create_app(
         config.encryption_key_b64,
         previous_keys=config.previous_encryption_keys,
     )
+    active_signer: ApprovalSigner | None = approval_signer
+    if active_signer is None and config.approval_signing_key_id and config.approval_signing_key_b64:
+        active_signer = Ed25519ApprovalSigner(
+            config.approval_signing_key_id,
+            config.approval_signing_key_b64,
+        )
     active_cache = cache or BoundedExactCache(
         capacity=config.cache_capacity,
         ttl_seconds=config.cache_ttl_seconds,
@@ -627,6 +661,7 @@ def create_app(
     app.state.ledger = active_ledger
     app.state.cache = active_cache
     app.state.policy_client = active_policy_client
+    app.state.approval_signer = active_signer
     app.state.telemetry = telemetry
     app.state.logger = api_logger
 
@@ -637,9 +672,9 @@ def create_app(
     @app.exception_handler(AuthError)
     async def _auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
         path = request.url.path
-        if path.startswith("/v1/"):
+        if path.startswith("/v1/") or path == "/mcp":
             telemetry.record_http(_normalize_metrics_route(path), exc.status_code, "client_error")
-            if path.startswith("/v1/actions"):
+            if path.startswith("/v1/actions") or path == "/mcp":
                 telemetry.inc("unauthorized_write_attempts_total")
         return _error_response(exc.status_code, exc.code, exc.message)
 
@@ -965,6 +1000,226 @@ def create_app(
 
         return await anyio.to_thread.run_sync(_handle_inference)
 
+    def _propose_action_core(
+        principal: Principal,
+        req: ActionProposalRequest,
+        route_label: str,
+    ) -> tuple[int, dict[str, Any], dict[str, str]]:
+        # Check global operational intake pause switch first (429 + Retry-After)
+        try:
+            controls = active_ledger.get_runtime_controls()
+        except LedgerError:
+            telemetry.record_http(route_label, 503, "error")
+            return (
+                503,
+                {"error": "ledger_unavailable", "detail": "Unable to read runtime intake controls"},
+                {"Cache-Control": "no-store"},
+            )
+        if not controls.intake_enabled:
+            telemetry.record_http(route_label, 429, "client_error")
+            return (
+                429,
+                {
+                    "error": "intake_paused",
+                    "detail": controls.reason or "Action proposal intake is temporarily paused by operator",
+                },
+                {"Cache-Control": "no-store", "Retry-After": "60"},
+            )
+
+        try:
+            authz = active_policy_client.authorize(
+                {
+                    "operation": "action.propose",
+                    "action_type": req.action_type,
+                    "run_id": req.run_id,
+                    "idempotency_key": req.idempotency_key,
+                    "target_id": req.target_id,
+                    "ticket_revision": req.ticket_revision,
+                    "tenant": principal.tenant,
+                    "app": principal.app,
+                    "subject": principal.sub,
+                }
+            )
+        except TransportError as exc:
+            telemetry.record_http(
+                route_label,
+                503,
+                "timeout" if exc.is_timeout else "error",
+                is_timeout=exc.is_timeout,
+            )
+            return (
+                503,
+                {"error": "policy_unavailable", "detail": "Policy authorization service is unavailable"},
+                {"Cache-Control": "no-store"},
+            )
+
+        if not authz.allowed:
+            telemetry.inc("policy_denials")
+            try:
+                active_ledger.record_api_audit(
+                    tenant=principal.tenant,
+                    event_type="action.propose_denied",
+                    outcome="denied",
+                    run_id=req.run_id,
+                    subject=principal.sub,
+                    policy_version=authz.policy_version,
+                    metadata={"action_type": req.action_type, "target_id": req.target_id},
+                )
+            except LedgerError:
+                pass
+            telemetry.record_http(route_label, 403, "policy_denied")
+            return (
+                403,
+                {"error": "policy_denied", "detail": authz.reason or "Action proposal denied by policy"},
+                {"Cache-Control": "no-store"},
+            )
+
+        try:
+            fingerprint = compute_effect_fingerprint(
+                tenant=principal.tenant,
+                action_type=req.action_type,
+                target_id=req.target_id,
+                ticket_revision=req.ticket_revision,
+                note=req.note,
+                idempotency_key=req.idempotency_key,
+            )
+            action_id = f"act_{uuid.uuid4().hex}"
+            aad = build_note_aad(
+                principal.tenant,
+                action_id=action_id,
+                idempotency_key=req.idempotency_key,
+            )
+            encrypted_note = cipher.encrypt(req.note, aad)
+        except CryptoError:
+            telemetry.record_http(route_label, 500, "error")
+            return (
+                500,
+                {"error": "crypto_error", "detail": "Failed to encrypt action payload"},
+                {"Cache-Control": "no-store"},
+            )
+
+        try:
+            record, created = active_ledger.propose_action(
+                tenant=principal.tenant,
+                idempotency_key=req.idempotency_key,
+                run_id=req.run_id,
+                action_type=req.action_type,
+                target_id=req.target_id,
+                ticket_revision=req.ticket_revision,
+                encrypted_note=encrypted_note,
+                effect_fingerprint=fingerprint,
+                actor_sub=principal.sub,
+                policy_version=authz.policy_version,
+                review_window_seconds=config.review_window_seconds,
+                action_id=action_id,
+            )
+        except ConflictError as exc:
+            telemetry.inc("duplicate_write_attempts_total")
+            telemetry.record_http(route_label, 409, "client_error")
+            return (
+                409,
+                {"error": "idempotency_conflict", "detail": str(exc)},
+                {"Cache-Control": "no-store"},
+            )
+        except (AuditWriteError, LedgerError):
+            telemetry.record_http(route_label, 503, "error")
+            return (
+                503,
+                {"error": "ledger_unavailable", "detail": "Failed to persist action proposal and audit event"},
+                {"Cache-Control": "no-store"},
+            )
+
+        resp_model = ActionProposalResponse(
+            action_id=record.action_id,
+            idempotency_key=record.idempotency_key,
+            status=record.status,
+            action_type=record.action_type,
+            target_id=record.target_id,
+            ticket_revision=record.ticket_revision,
+            actor=record.actor_sub,
+            policy_version=record.policy_version,
+            effect_fingerprint=record.effect_fingerprint,
+            expires_at=format_utc_timestamp(record.expires_at),
+            created_at=format_utc_timestamp(record.created_at),
+        )
+        status_code = 201 if created else 200
+        telemetry.record_http(route_label, status_code, "ok")
+        log_event(
+            api_logger,
+            role="api",
+            event="action.proposed",
+            tenant=principal.tenant,
+            run_id=req.run_id,
+            action_id=record.action_id,
+            action_type=record.action_type,
+            policy_version=record.policy_version,
+            effect_fingerprint=record.effect_fingerprint,
+            status_code=status_code,
+            outcome="created" if created else "idempotent_replay",
+        )
+        return status_code, resp_model.model_dump(mode="json"), {"Cache-Control": "no-store"}
+
+    def _record_to_summary(record: ActionRecord) -> ActionSummaryItem:
+        return ActionSummaryItem(
+            action_id=record.action_id,
+            idempotency_key=record.idempotency_key,
+            status=record.status,
+            action_type=record.action_type,
+            target_id=record.target_id,
+            ticket_revision=record.ticket_revision,
+            actor=record.actor_sub,
+            reviewer=record.reviewer_sub,
+            policy_version=record.policy_version,
+            effect_fingerprint=record.effect_fingerprint,
+            receipt_id=record.receipt_id,
+            reason=record.reason,
+            reconcile_attempts=record.reconcile_attempts,
+            manual_resolver_1=record.manual_resolver_1,
+            manual_resolver_2=record.manual_resolver_2,
+            expires_at=format_utc_timestamp(record.expires_at),
+            dispatch_expires_at=(
+                format_utc_timestamp(record.dispatch_expires_at)
+                if record.dispatch_expires_at is not None
+                else None
+            ),
+            created_at=format_utc_timestamp(record.created_at),
+            updated_at=format_utc_timestamp(record.updated_at),
+        )
+
+    @app.get(
+        "/v1/actions",
+        response_model=ActionListResponse,
+        tags=["actions"],
+        summary="List tenant-scoped actions with keyset pagination (Reviewer Inbox; never returns notes)",
+    )
+    def list_actions(
+        status: ActionStatus | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+        cursor: str | None = Query(default=None),
+        principal: Principal = Depends(authenticate),
+    ) -> Response:
+        route = "/v1/actions"
+        try:
+            records, next_cursor = active_ledger.list_actions(
+                principal.tenant,
+                status=status,
+                limit=limit,
+                cursor=cursor,
+            )
+        except LedgerError as exc:
+            return _fail(route, 400, "invalid_query", str(exc))
+
+        resp_model = ActionListResponse(
+            items=[_record_to_summary(r) for r in records],
+            next_cursor=next_cursor,
+        )
+        telemetry.record_http(route, 200, "ok")
+        return JSONResponse(
+            status_code=200,
+            content=resp_model.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post(
         "/v1/actions",
         response_model=ActionProposalResponse,
@@ -984,132 +1239,10 @@ def create_app(
             return parsed
         req = parsed
 
-        def _handle_action_proposal() -> Response:
-            try:
-                authz = active_policy_client.authorize(
-                    {
-                        "operation": "action.propose",
-                        "action_type": req.action_type,
-                        "run_id": req.run_id,
-                        "idempotency_key": req.idempotency_key,
-                        "target_id": req.target_id,
-                        "ticket_revision": req.ticket_revision,
-                        "tenant": principal.tenant,
-                        "app": principal.app,
-                        "subject": principal.sub,
-                    }
-                )
-            except TransportError as exc:
-                return _fail(
-                    route,
-                    503,
-                    "policy_unavailable",
-                    "Policy authorization service is unavailable",
-                    is_timeout=exc.is_timeout,
-                )
-
-            if not authz.allowed:
-                telemetry.inc("policy_denials")
-                try:
-                    active_ledger.record_api_audit(
-                        tenant=principal.tenant,
-                        event_type="action.propose_denied",
-                        outcome="denied",
-                        run_id=req.run_id,
-                        subject=principal.sub,
-                        policy_version=authz.policy_version,
-                        metadata={"action_type": req.action_type, "target_id": req.target_id},
-                    )
-                except LedgerError:
-                    pass
-                return _fail(
-                    route,
-                    403,
-                    "policy_denied",
-                    authz.reason or "Action proposal denied by policy",
-                    outcome="policy_denied",
-                )
-
-            try:
-                fingerprint = compute_effect_fingerprint(
-                    tenant=principal.tenant,
-                    action_type=req.action_type,
-                    target_id=req.target_id,
-                    ticket_revision=req.ticket_revision,
-                    note=req.note,
-                    idempotency_key=req.idempotency_key,
-                )
-                action_id = f"act_{uuid.uuid4().hex}"
-                aad = build_note_aad(
-                    principal.tenant,
-                    action_id=action_id,
-                    idempotency_key=req.idempotency_key,
-                )
-                encrypted_note = cipher.encrypt(req.note, aad)
-            except CryptoError:
-                return _fail(route, 500, "crypto_error", "Failed to encrypt action payload")
-
-            try:
-                record, created = active_ledger.propose_action(
-                    tenant=principal.tenant,
-                    idempotency_key=req.idempotency_key,
-                    run_id=req.run_id,
-                    action_type=req.action_type,
-                    target_id=req.target_id,
-                    ticket_revision=req.ticket_revision,
-                    encrypted_note=encrypted_note,
-                    effect_fingerprint=fingerprint,
-                    actor_sub=principal.sub,
-                    policy_version=authz.policy_version,
-                    review_window_seconds=config.review_window_seconds,
-                    action_id=action_id,
-                )
-            except ConflictError as exc:
-                telemetry.inc("duplicate_write_attempts_total")
-                return _fail(route, 409, "idempotency_conflict", str(exc))
-            except (AuditWriteError, LedgerError):
-                return _fail(
-                    route,
-                    503,
-                    "ledger_unavailable",
-                    "Failed to persist action proposal and audit event",
-                )
-
-            resp_model = ActionProposalResponse(
-                action_id=record.action_id,
-                idempotency_key=record.idempotency_key,
-                status=record.status,
-                action_type=record.action_type,
-                target_id=record.target_id,
-                ticket_revision=record.ticket_revision,
-                actor=record.actor_sub,
-                policy_version=record.policy_version,
-                effect_fingerprint=record.effect_fingerprint,
-                expires_at=format_utc_timestamp(record.expires_at),
-                created_at=format_utc_timestamp(record.created_at),
-            )
-            status_code = 201 if created else 200
-            telemetry.record_http(route, status_code, "ok")
-            log_event(
-                api_logger,
-                role="api",
-                event="action.proposed",
-                tenant=principal.tenant,
-                run_id=req.run_id,
-                action_id=record.action_id,
-                action_type=record.action_type,
-                policy_version=record.policy_version,
-                effect_fingerprint=record.effect_fingerprint,
-                status_code=status_code,
-                outcome="created" if created else "idempotent_replay",
-            )
-            return JSONResponse(
-                status_code=status_code,
-                content=resp_model.model_dump(mode="json"),
-                headers={"Cache-Control": "no-store"},
-            )
-
-        return await anyio.to_thread.run_sync(_handle_action_proposal)
+        status_code, content, hdrs = await anyio.to_thread.run_sync(
+            _propose_action_core, principal, req, route
+        )
+        return JSONResponse(status_code=status_code, content=content, headers=hdrs)
 
     @app.get(
         "/v1/actions/{action_id}",
@@ -1279,6 +1412,8 @@ def create_app(
                     effect_fingerprint=req.effect_fingerprint,
                     policy_version=req.policy_version,
                     reason=req.reason,
+                    dispatch_window_seconds=config.dispatch_window_seconds,
+                    approval_signer=active_signer,
                 )
             except NotFoundError:
                 return _fail(route, 404, "not_found", "Action not found")
@@ -1325,6 +1460,170 @@ def create_app(
             )
 
         return await anyio.to_thread.run_sync(_handle_review)
+
+    @app.post(
+        "/v1/actions/{action_id}/resolve",
+        response_model=ActionResolveResponse,
+        tags=["actions"],
+        summary="Dual-control audited resolution for an action escalated to manual review",
+    )
+    async def post_action_resolve(
+        action_id: str,
+        request: Request,
+        principal: Principal = Depends(authenticate),
+    ) -> Response:
+        route = "/v1/actions/{action_id}/resolve"
+        parsed = await _parse_strict_body(request, ActionResolveRequest)
+        if isinstance(parsed, JSONResponse):
+            telemetry.record_http(route, parsed.status_code, "client_error")
+            return parsed
+        req = parsed
+
+        def _handle_resolve() -> Response:
+            try:
+                updated, awaiting_second = active_ledger.resolve_manual_action(
+                    tenant=principal.tenant,
+                    action_id=action_id,
+                    operator_sub=principal.sub,
+                    outcome=req.outcome,
+                    effect_fingerprint=req.effect_fingerprint,
+                    resolution_note=req.resolution_note,
+                    receipt_id=req.receipt_id,
+                )
+            except NotFoundError:
+                return _fail(route, 404, "not_found", "Action not found")
+            except SelfReviewError as exc:
+                telemetry.inc("unauthorized_write_attempts_total")
+                return _fail(route, 403, "dual_control_violation", str(exc))
+            except ConflictError as exc:
+                return _fail(route, 409, "resolution_conflict", str(exc))
+            except (AuditWriteError, LedgerError) as exc:
+                return _fail(route, 400, "invalid_resolution", str(exc))
+
+            resp_model = ActionResolveResponse(
+                action_id=updated.action_id,
+                status=updated.status,
+                manual_resolver_1=updated.manual_resolver_1 or principal.sub,
+                manual_resolver_2=updated.manual_resolver_2,
+                receipt_id=updated.receipt_id,
+                resolution_note=updated.manual_resolution_note,
+                awaiting_second_operator=awaiting_second,
+                updated_at=format_utc_timestamp(updated.updated_at),
+            )
+            telemetry.record_http(route, 200, "ok")
+            return JSONResponse(
+                status_code=200,
+                content=resp_model.model_dump(mode="json"),
+                headers={"Cache-Control": "no-store"},
+            )
+
+        return await anyio.to_thread.run_sync(_handle_resolve)
+
+    @app.get(
+        "/v1/audit-events",
+        response_model=AuditEventListResponse,
+        tags=["audit"],
+        summary="Read tenant-scoped paged append-only audit events (zero prompts, notes, or secrets)",
+    )
+    def list_audit_events(
+        since_event_id: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=500),
+        action_id: str | None = Query(default=None),
+        principal: Principal = Depends(authenticate),
+    ) -> Response:
+        route = "/v1/audit-events"
+        try:
+            events = active_ledger.list_audit_events(
+                tenant=principal.tenant,
+                action_id=action_id,
+                since_event_id=since_event_id,
+                limit=limit,
+            )
+        except LedgerError as exc:
+            return _fail(route, 400, "invalid_query", str(exc))
+
+        items = [
+            AuditEventItem(
+                event_id=ev.event_id,
+                event_uuid=ev.event_uuid,
+                occurred_at=format_utc_timestamp(ev.occurred_at),
+                tenant=ev.tenant,
+                actor_role=ev.actor_role,
+                event_type=ev.event_type,
+                run_id=ev.run_id,
+                action_id=ev.action_id,
+                subject=ev.subject,
+                policy_version=ev.policy_version,
+                effect_fingerprint=ev.effect_fingerprint,
+                outcome=ev.outcome,
+                metadata=ev.metadata,
+            )
+            for ev in events
+        ]
+        next_since = items[-1].event_id if len(items) == limit else None
+        resp_model = AuditEventListResponse(items=items, next_since_event_id=next_since)
+        telemetry.record_http(route, 200, "ok")
+        return JSONResponse(
+            status_code=200,
+            content=resp_model.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get(
+        "/.well-known/oauth-protected-resource",
+        tags=["mcp"],
+        summary="RFC 9728 OAuth 2.0 Protected Resource Metadata for MCP clients",
+    )
+    async def oauth_protected_resource(request: Request) -> JSONResponse:
+        resource = config.public_base_url or f"https://{request.url.netloc}"
+        doc = build_oauth_protected_resource_metadata(
+            resource=resource,
+            authorization_server=config.jwt.issuer,
+        )
+        return JSONResponse(status_code=200, content=doc, headers={"Cache-Control": "no-store"})
+
+    if config.mcp_enabled:
+
+        @app.post(
+            "/mcp",
+            tags=["mcp"],
+            summary="Stateless Streamable HTTP MCP JSON-RPC 2.0 endpoint (propose_private_note, get_action_status)",
+        )
+        async def post_mcp(
+            request: Request,
+            principal: Principal = Depends(authenticate),
+        ) -> Response:
+            route = "/mcp"
+            raw = await request.body()
+            try:
+                body = loads_strict_object(raw, max_bytes=MAX_REQUEST_BYTES)
+            except PayloadTooLargeError:
+                return _fail(route, 413, "payload_too_large", "MCP request exceeds 32 KiB cap")
+            except StrictJSONError as exc:
+                return _fail(route, 400, "invalid_json", str(exc))
+
+            def _mcp_status(action_id: str) -> tuple[int, dict[str, Any]]:
+                try:
+                    rec = active_ledger.get_action(principal.tenant, action_id)
+                except NotFoundError:
+                    return 404, {"error": "not_found", "detail": "Action not found"}
+                except LedgerError:
+                    return 503, {"error": "ledger_unavailable", "detail": "Unable to read action state"}
+                return 200, _record_to_summary(rec).model_dump(mode="json")
+
+            def _mcp_propose(proposal_req: ActionProposalRequest) -> tuple[int, dict[str, Any]]:
+                code, payload, _ = _propose_action_core(principal, proposal_req, route)
+                return code, payload
+
+            status_code, rpc_resp = await anyio.to_thread.run_sync(
+                lambda: handle_mcp_jsonrpc(body, propose_fn=_mcp_propose, status_fn=_mcp_status)
+            )
+            telemetry.record_http(route, status_code, "ok" if status_code == 200 else "client_error")
+            return JSONResponse(
+                status_code=status_code,
+                content=rpc_resp,
+                headers={"Cache-Control": "no-store"},
+            )
 
     _attach_openapi_contract(app)
     return app

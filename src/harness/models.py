@@ -8,9 +8,9 @@ string rejection.
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, StrictStr
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 KNOWLEDGE_ROUTE: Literal["knowledge.v1"] = "knowledge.v1"
 INTERNAL_NOTE_ACTION: Literal["helpdesk.internal_note.v1"] = "helpdesk.internal_note.v1"
@@ -92,6 +92,8 @@ class ActionStatus(StrEnum):
     DONE = "done"
     BLOCKED = "blocked"
     UNKNOWN = "unknown"
+    MANUAL = "manual"
+    RESOLVED_NOT_APPLIED = "resolved_not_applied"
 
     # Lowercase aliases for ergonomics
     pending = "pending"
@@ -102,6 +104,8 @@ class ActionStatus(StrEnum):
     done = "done"
     blocked = "blocked"
     unknown = "unknown"
+    manual = "manual"
+    resolved_not_applied = "resolved_not_applied"
 
 
 class StrictSchema(BaseModel):
@@ -116,7 +120,7 @@ class StrictSchema(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Public Harness API Request / Response Schemas (4 HTTPS operations)
+# Public Harness API Request / Response Schemas (v1 wire-compatible + v2 additive)
 # ---------------------------------------------------------------------------
 
 
@@ -196,6 +200,76 @@ class ActionReviewResponse(StrictSchema):
     reviewed_at: IdentifierStr
 
 
+class ActionSummaryItem(StrictSchema):
+    """Sanitized inbox listing item — NEVER includes decrypted internal note text."""
+
+    action_id: IdentifierStr
+    idempotency_key: IdentifierStr
+    status: ActionStatus
+    action_type: IdentifierStr
+    target_id: IdentifierStr
+    ticket_revision: IdentifierStr
+    actor: IdentifierStr
+    reviewer: IdentifierStr | None = None
+    policy_version: IdentifierStr
+    effect_fingerprint: IdentifierStr
+    receipt_id: IdentifierStr | None = None
+    reason: ReasonStr | None = None
+    reconcile_attempts: StrictInt = 0
+    manual_resolver_1: IdentifierStr | None = None
+    manual_resolver_2: IdentifierStr | None = None
+    expires_at: IdentifierStr
+    dispatch_expires_at: IdentifierStr | None = None
+    created_at: IdentifierStr
+    updated_at: IdentifierStr
+
+
+class ActionListResponse(StrictSchema):
+    items: list[ActionSummaryItem]
+    next_cursor: IdentifierStr | None = None
+
+
+class ActionResolveRequest(StrictSchema):
+    """Dual-control case resolution request for actions in ``manual`` status."""
+
+    outcome: Literal["confirmed_applied", "confirmed_not_applied"]
+    effect_fingerprint: IdentifierStr
+    receipt_id: IdentifierStr | None = None
+    resolution_note: ReasonStr
+
+
+class ActionResolveResponse(StrictSchema):
+    action_id: IdentifierStr
+    status: ActionStatus
+    manual_resolver_1: IdentifierStr
+    manual_resolver_2: IdentifierStr | None = None
+    receipt_id: IdentifierStr | None = None
+    resolution_note: ReasonStr | None = None
+    awaiting_second_operator: StrictBool
+    updated_at: IdentifierStr
+
+
+class AuditEventItem(StrictSchema):
+    event_id: StrictInt
+    event_uuid: IdentifierStr
+    occurred_at: IdentifierStr
+    tenant: IdentifierStr
+    actor_role: IdentifierStr
+    event_type: IdentifierStr
+    run_id: IdentifierStr | None = None
+    action_id: IdentifierStr | None = None
+    subject: IdentifierStr | None = None
+    policy_version: IdentifierStr | None = None
+    effect_fingerprint: IdentifierStr | None = None
+    outcome: IdentifierStr
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class AuditEventListResponse(StrictSchema):
+    items: list[AuditEventItem]
+    next_since_event_id: StrictInt | None = None
+
+
 # ---------------------------------------------------------------------------
 # External Customer Service Contract Schemas
 # ---------------------------------------------------------------------------
@@ -252,11 +326,17 @@ class ConnectorStatusResponse(StrictSchema):
 
 __all__ = [
     "ActionInspectionResponse",
+    "ActionListResponse",
     "ActionProposalRequest",
     "ActionProposalResponse",
+    "ActionResolveRequest",
+    "ActionResolveResponse",
     "ActionReviewRequest",
     "ActionReviewResponse",
     "ActionStatus",
+    "ActionSummaryItem",
+    "AuditEventItem",
+    "AuditEventListResponse",
     "CacheScope",
     "ConnectorExecuteResponse",
     "ConnectorStatusResponse",

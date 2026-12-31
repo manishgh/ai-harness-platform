@@ -43,17 +43,19 @@ const (
 type ActionStatus string
 
 const (
-	StatusPending  ActionStatus = "pending"
-	StatusRejected ActionStatus = "rejected"
-	StatusExpired  ActionStatus = "expired"
-	StatusQueued   ActionStatus = "queued"
-	StatusSending  ActionStatus = "sending"
-	StatusDone     ActionStatus = "done"
-	StatusBlocked  ActionStatus = "blocked"
-	StatusUnknown  ActionStatus = "unknown"
+	StatusPending            ActionStatus = "pending"
+	StatusRejected           ActionStatus = "rejected"
+	StatusExpired            ActionStatus = "expired"
+	StatusQueued             ActionStatus = "queued"
+	StatusSending            ActionStatus = "sending"
+	StatusDone               ActionStatus = "done"
+	StatusBlocked            ActionStatus = "blocked"
+	StatusUnknown            ActionStatus = "unknown"
+	StatusManual             ActionStatus = "manual"
+	StatusResolvedNotApplied ActionStatus = "resolved_not_applied"
 )
 
-// IsValid reports whether s is one of the eight Release 1 governed action states.
+// IsValid reports whether s is one of the governed action lifecycle states.
 func (s ActionStatus) IsValid() bool {
 	switch s {
 	case StatusPending,
@@ -63,7 +65,9 @@ func (s ActionStatus) IsValid() bool {
 		StatusSending,
 		StatusDone,
 		StatusBlocked,
-		StatusUnknown:
+		StatusUnknown,
+		StatusManual,
+		StatusResolvedNotApplied:
 		return true
 	default:
 		return false
@@ -78,9 +82,22 @@ const (
 	DecisionReject  ReviewDecision = "reject"
 )
 
-// IsValid reports whether d is an approved Release 1 review decision ("approve" or "reject").
+// IsValid reports whether d is an approved review decision ("approve" or "reject").
 func (d ReviewDecision) IsValid() bool {
 	return d == DecisionApprove || d == DecisionReject
+}
+
+// ManualResolutionOutcome represents a dual-control outcome for POST /v1/actions/{action_id}/resolve.
+type ManualResolutionOutcome string
+
+const (
+	OutcomeConfirmedApplied    ManualResolutionOutcome = "confirmed_applied"
+	OutcomeConfirmedNotApplied ManualResolutionOutcome = "confirmed_not_applied"
+)
+
+// IsValid reports whether o is an approved dual-control manual resolution outcome.
+func (o ManualResolutionOutcome) IsValid() bool {
+	return o == OutcomeConfirmedApplied || o == OutcomeConfirmedNotApplied
 }
 
 // InferenceRequest is the request payload for POST /v1/inference.
@@ -167,6 +184,93 @@ type ActionReviewResponse struct {
 	PolicyVersion     string       `json:"policy_version"`
 	EffectFingerprint string       `json:"effect_fingerprint"`
 	ReviewedAt        string       `json:"reviewed_at"`
+}
+
+// ActionSummaryItem is a sanitized Reviewer Inbox entry returned by GET /v1/actions.
+// It deliberately never includes decrypted internal note text.
+type ActionSummaryItem struct {
+	ActionID          string       `json:"action_id"`
+	IdempotencyKey    string       `json:"idempotency_key"`
+	Status            ActionStatus `json:"status"`
+	ActionType        string       `json:"action_type"`
+	TargetID          string       `json:"target_id"`
+	TicketRevision    string       `json:"ticket_revision"`
+	Actor             string       `json:"actor"`
+	Reviewer          *string      `json:"reviewer,omitempty"`
+	PolicyVersion     string       `json:"policy_version"`
+	EffectFingerprint string       `json:"effect_fingerprint"`
+	ReceiptID         *string      `json:"receipt_id,omitempty"`
+	Reason            *string      `json:"reason,omitempty"`
+	ReconcileAttempts int          `json:"reconcile_attempts"`
+	ManualResolver1   *string      `json:"manual_resolver_1,omitempty"`
+	ManualResolver2   *string      `json:"manual_resolver_2,omitempty"`
+	ExpiresAt         string       `json:"expires_at"`
+	DispatchExpiresAt *string      `json:"dispatch_expires_at,omitempty"`
+	CreatedAt         string       `json:"created_at"`
+	UpdatedAt         string       `json:"updated_at"`
+}
+
+// ListActionsOptions configures query parameters for GET /v1/actions.
+type ListActionsOptions struct {
+	Status ActionStatus
+	Limit  int
+	Cursor string
+}
+
+// ActionListResponse is the paginated response payload returned by GET /v1/actions.
+type ActionListResponse struct {
+	Items      []ActionSummaryItem `json:"items"`
+	NextCursor *string             `json:"next_cursor,omitempty"`
+}
+
+// ActionResolveRequest is the dual-control request payload for POST /v1/actions/{action_id}/resolve.
+type ActionResolveRequest struct {
+	Outcome           ManualResolutionOutcome `json:"outcome"`
+	EffectFingerprint string                  `json:"effect_fingerprint"`
+	ReceiptID         *string                 `json:"receipt_id,omitempty"`
+	ResolutionNote    string                  `json:"resolution_note"`
+}
+
+// ActionResolveResponse is the response payload returned by POST /v1/actions/{action_id}/resolve.
+type ActionResolveResponse struct {
+	ActionID               string       `json:"action_id"`
+	Status                 ActionStatus `json:"status"`
+	ManualResolver1        string       `json:"manual_resolver_1"`
+	ManualResolver2        *string      `json:"manual_resolver_2,omitempty"`
+	ReceiptID              *string      `json:"receipt_id,omitempty"`
+	ResolutionNote         *string      `json:"resolution_note,omitempty"`
+	AwaitingSecondOperator bool         `json:"awaiting_second_operator"`
+	UpdatedAt              string       `json:"updated_at"`
+}
+
+// AuditEventItem is a sanitized append-only audit event returned by GET /v1/audit-events.
+type AuditEventItem struct {
+	EventID           int64          `json:"event_id"`
+	EventUUID         string         `json:"event_uuid"`
+	OccurredAt        string         `json:"occurred_at"`
+	Tenant            string         `json:"tenant"`
+	ActorRole         string         `json:"actor_role"`
+	EventType         string         `json:"event_type"`
+	RunID             *string        `json:"run_id,omitempty"`
+	ActionID          *string        `json:"action_id,omitempty"`
+	Subject           *string        `json:"subject,omitempty"`
+	PolicyVersion     *string        `json:"policy_version,omitempty"`
+	EffectFingerprint *string        `json:"effect_fingerprint,omitempty"`
+	Outcome           string         `json:"outcome"`
+	Metadata          map[string]any `json:"metadata,omitempty"`
+}
+
+// ListAuditEventsOptions configures query parameters for GET /v1/audit-events.
+type ListAuditEventsOptions struct {
+	SinceEventID int64
+	Limit        int
+	ActionID     string
+}
+
+// AuditEventListResponse is the paginated response payload returned by GET /v1/audit-events.
+type AuditEventListResponse struct {
+	Items            []AuditEventItem `json:"items"`
+	NextSinceEventID *int64           `json:"next_since_event_id,omitempty"`
 }
 
 // HealthResponse is the response payload returned by GET /healthz.

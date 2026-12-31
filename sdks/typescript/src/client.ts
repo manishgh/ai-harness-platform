@@ -34,12 +34,20 @@ import {
   INTERNAL_NOTE_ACTION,
   KNOWLEDGE_ROUTE,
   type ActionInspectionResponse,
+  type ActionListOptions,
+  type ActionListResponse,
   type ActionProposalRequest,
   type ActionProposalResponse,
   type ActionProposalResult,
+  type ActionResolveRequest,
+  type ActionResolveResponse,
   type ActionReviewRequest,
   type ActionReviewResponse,
   type ActionStatus,
+  type ActionSummaryItem,
+  type AuditEventItem,
+  type AuditEventListOptions,
+  type AuditEventListResponse,
   type HarnessClientOptions,
   type HealthResponse,
   type InferenceRequest,
@@ -145,6 +153,69 @@ const ACTION_REVIEW_RESPONSE_KEYS = new Set<string>([
   "policy_version",
   "effect_fingerprint",
   "reviewed_at",
+]);
+
+const ACTION_SUMMARY_ITEM_KEYS = new Set<string>([
+  "action_id",
+  "idempotency_key",
+  "status",
+  "action_type",
+  "target_id",
+  "ticket_revision",
+  "actor",
+  "reviewer",
+  "policy_version",
+  "effect_fingerprint",
+  "receipt_id",
+  "reason",
+  "reconcile_attempts",
+  "manual_resolver_1",
+  "manual_resolver_2",
+  "expires_at",
+  "dispatch_expires_at",
+  "created_at",
+  "updated_at",
+]);
+
+const ACTION_LIST_RESPONSE_KEYS = new Set<string>(["items", "next_cursor"]);
+
+const ACTION_RESOLVE_REQUEST_KEYS = new Set<string>([
+  "outcome",
+  "effect_fingerprint",
+  "receipt_id",
+  "resolution_note",
+]);
+
+const ACTION_RESOLVE_RESPONSE_KEYS = new Set<string>([
+  "action_id",
+  "status",
+  "manual_resolver_1",
+  "manual_resolver_2",
+  "receipt_id",
+  "resolution_note",
+  "awaiting_second_operator",
+  "updated_at",
+]);
+
+const AUDIT_EVENT_ITEM_KEYS = new Set<string>([
+  "event_id",
+  "event_uuid",
+  "occurred_at",
+  "tenant",
+  "actor_role",
+  "event_type",
+  "run_id",
+  "action_id",
+  "subject",
+  "policy_version",
+  "effect_fingerprint",
+  "outcome",
+  "metadata",
+]);
+
+const AUDIT_EVENT_LIST_RESPONSE_KEYS = new Set<string>([
+  "items",
+  "next_since_event_id",
 ]);
 
 /**
@@ -615,6 +686,169 @@ function validateActionReviewResponse(obj: Record<string, unknown>): ActionRevie
   };
 }
 
+function validateNonNegativeInt(
+  value: unknown,
+  fieldName: string,
+  ErrorClass: typeof HarnessValidationError | typeof HarnessTransportError,
+): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new ErrorClass(`${fieldName} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function validateActionSummaryItem(raw: unknown): ActionSummaryItem {
+  const obj = assertPlainObject(raw, "ActionSummaryItem", HarnessTransportError);
+  assertExactAllowedKeys(
+    obj,
+    ACTION_SUMMARY_ITEM_KEYS,
+    "ActionSummaryItem",
+    HarnessTransportError,
+  );
+  return {
+    action_id: validateIdentifierField(obj["action_id"], "action_id", HarnessTransportError),
+    idempotency_key: validateIdentifierField(
+      obj["idempotency_key"],
+      "idempotency_key",
+      HarnessTransportError,
+    ),
+    status: validateActionStatusField(obj["status"], HarnessTransportError),
+    action_type: validateIdentifierField(obj["action_type"], "action_type", HarnessTransportError),
+    target_id: validateIdentifierField(obj["target_id"], "target_id", HarnessTransportError),
+    ticket_revision: validateIdentifierField(
+      obj["ticket_revision"],
+      "ticket_revision",
+      HarnessTransportError,
+    ),
+    actor: validateIdentifierField(obj["actor"], "actor", HarnessTransportError),
+    reviewer: validateOptionalIdentifier(obj["reviewer"], "reviewer"),
+    policy_version: validateIdentifierField(
+      obj["policy_version"],
+      "policy_version",
+      HarnessTransportError,
+    ),
+    effect_fingerprint: validateIdentifierField(
+      obj["effect_fingerprint"],
+      "effect_fingerprint",
+      HarnessTransportError,
+    ),
+    receipt_id: validateOptionalIdentifier(obj["receipt_id"], "receipt_id"),
+    reason: validateOptionalReason(obj["reason"]),
+    reconcile_attempts: validateNonNegativeInt(
+      obj["reconcile_attempts"] ?? 0,
+      "reconcile_attempts",
+      HarnessTransportError,
+    ),
+    manual_resolver_1: validateOptionalIdentifier(obj["manual_resolver_1"], "manual_resolver_1"),
+    manual_resolver_2: validateOptionalIdentifier(obj["manual_resolver_2"], "manual_resolver_2"),
+    expires_at: validateIdentifierField(obj["expires_at"], "expires_at", HarnessTransportError),
+    dispatch_expires_at: validateOptionalIdentifier(
+      obj["dispatch_expires_at"],
+      "dispatch_expires_at",
+    ),
+    created_at: validateIdentifierField(obj["created_at"], "created_at", HarnessTransportError),
+    updated_at: validateIdentifierField(obj["updated_at"], "updated_at", HarnessTransportError),
+  };
+}
+
+function validateActionListResponse(obj: Record<string, unknown>): ActionListResponse {
+  assertExactAllowedKeys(
+    obj,
+    ACTION_LIST_RESPONSE_KEYS,
+    "ActionListResponse",
+    HarnessTransportError,
+  );
+  const rawItems = obj["items"];
+  if (!Array.isArray(rawItems)) {
+    throw new HarnessTransportError("ActionListResponse 'items' must be an array");
+  }
+  return {
+    items: rawItems.map((it) => validateActionSummaryItem(it)),
+    next_cursor: validateOptionalIdentifier(obj["next_cursor"], "next_cursor"),
+  };
+}
+
+function validateActionResolveResponse(obj: Record<string, unknown>): ActionResolveResponse {
+  assertExactAllowedKeys(
+    obj,
+    ACTION_RESOLVE_RESPONSE_KEYS,
+    "ActionResolveResponse",
+    HarnessTransportError,
+  );
+  const awaiting = obj["awaiting_second_operator"];
+  if (typeof awaiting !== "boolean") {
+    throw new HarnessTransportError(
+      "ActionResolveResponse 'awaiting_second_operator' must be a boolean",
+    );
+  }
+  const rawNote = obj["resolution_note"];
+  const resolution_note =
+    rawNote === undefined || rawNote === null
+      ? null
+      : validateTextField(rawNote, "resolution_note", MAX_REASON_CHARS, true, HarnessTransportError);
+  return {
+    action_id: validateIdentifierField(obj["action_id"], "action_id", HarnessTransportError),
+    status: validateActionStatusField(obj["status"], HarnessTransportError),
+    manual_resolver_1: validateIdentifierField(
+      obj["manual_resolver_1"],
+      "manual_resolver_1",
+      HarnessTransportError,
+    ),
+    manual_resolver_2: validateOptionalIdentifier(obj["manual_resolver_2"], "manual_resolver_2"),
+    receipt_id: validateOptionalIdentifier(obj["receipt_id"], "receipt_id"),
+    resolution_note,
+    awaiting_second_operator: awaiting,
+    updated_at: validateIdentifierField(obj["updated_at"], "updated_at", HarnessTransportError),
+  };
+}
+
+function validateAuditEventItem(raw: unknown): AuditEventItem {
+  const obj = assertPlainObject(raw, "AuditEventItem", HarnessTransportError);
+  assertExactAllowedKeys(obj, AUDIT_EVENT_ITEM_KEYS, "AuditEventItem", HarnessTransportError);
+  const rawMeta = obj["metadata"] ?? {};
+  const metadata = assertPlainObject(rawMeta, "AuditEventItem.metadata", HarnessTransportError);
+  return {
+    event_id: validateNonNegativeInt(obj["event_id"], "event_id", HarnessTransportError),
+    event_uuid: validateIdentifierField(obj["event_uuid"], "event_uuid", HarnessTransportError),
+    occurred_at: validateIdentifierField(obj["occurred_at"], "occurred_at", HarnessTransportError),
+    tenant: validateIdentifierField(obj["tenant"], "tenant", HarnessTransportError),
+    actor_role: validateIdentifierField(obj["actor_role"], "actor_role", HarnessTransportError),
+    event_type: validateIdentifierField(obj["event_type"], "event_type", HarnessTransportError),
+    run_id: validateOptionalIdentifier(obj["run_id"], "run_id"),
+    action_id: validateOptionalIdentifier(obj["action_id"], "action_id"),
+    subject: validateOptionalIdentifier(obj["subject"], "subject"),
+    policy_version: validateOptionalIdentifier(obj["policy_version"], "policy_version"),
+    effect_fingerprint: validateOptionalIdentifier(
+      obj["effect_fingerprint"],
+      "effect_fingerprint",
+    ),
+    outcome: validateIdentifierField(obj["outcome"], "outcome", HarnessTransportError),
+    metadata,
+  };
+}
+
+function validateAuditEventListResponse(obj: Record<string, unknown>): AuditEventListResponse {
+  assertExactAllowedKeys(
+    obj,
+    AUDIT_EVENT_LIST_RESPONSE_KEYS,
+    "AuditEventListResponse",
+    HarnessTransportError,
+  );
+  const rawItems = obj["items"];
+  if (!Array.isArray(rawItems)) {
+    throw new HarnessTransportError("AuditEventListResponse 'items' must be an array");
+  }
+  const rawNext = obj["next_since_event_id"];
+  const next_since_event_id =
+    rawNext === undefined || rawNext === null
+      ? null
+      : validateNonNegativeInt(rawNext, "next_since_event_id", HarnessTransportError);
+  return {
+    items: rawItems.map((it) => validateAuditEventItem(it)),
+    next_since_event_id,
+  };
+}
+
 function validateHealthResponse(obj: Record<string, unknown>): HealthResponse {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(obj)) {
@@ -976,6 +1210,140 @@ export class HarnessClient {
       payloadSecrets,
     });
     return validateActionReviewResponse(parsed);
+  }
+
+  /**
+   * `GET /v1/actions` — Keyset-paginated Reviewer Inbox (never returns decrypted note text).
+   */
+  async listActions(
+    options?: ActionListOptions,
+    signal?: AbortSignal,
+  ): Promise<ActionListResponse> {
+    const query = new URLSearchParams();
+    if (options !== undefined) {
+      if (options.status !== undefined) {
+        query.set("status", validateActionStatusField(options.status, HarnessValidationError));
+      }
+      if (options.limit !== undefined) {
+        const limit = validateNonNegativeInt(options.limit, "limit", HarnessValidationError);
+        if (limit < 1 || limit > 200) {
+          throw new HarnessValidationError("limit must be between 1 and 200");
+        }
+        query.set("limit", String(limit));
+      }
+      if (options.cursor !== undefined) {
+        query.set("cursor", validateIdentifierField(options.cursor, "cursor", HarnessValidationError));
+      }
+    }
+    const qs = query.toString();
+    const { parsed } = await this.#requestJson({
+      method: "GET",
+      path: qs.length > 0 ? `/v1/actions?${qs}` : "/v1/actions",
+      isProtected: true,
+      expectedStatuses: [200],
+      signal,
+    });
+    return validateActionListResponse(parsed);
+  }
+
+  /**
+   * `POST /v1/actions/{action_id}/resolve` — Dual-control audited resolution for `manual` actions.
+   */
+  async resolveManualAction(
+    actionId: string,
+    req: ActionResolveRequest,
+    signal?: AbortSignal,
+  ): Promise<ActionResolveResponse> {
+    const encodedId = validateActionIdParam(actionId);
+    const obj = assertPlainObject(req, "ActionResolveRequest", HarnessValidationError);
+    assertExactAllowedKeys(
+      obj,
+      ACTION_RESOLVE_REQUEST_KEYS,
+      "ActionResolveRequest",
+      HarnessValidationError,
+    );
+    const outcome = obj["outcome"];
+    if (outcome !== "confirmed_applied" && outcome !== "confirmed_not_applied") {
+      throw new HarnessValidationError(
+        "outcome must be 'confirmed_applied' or 'confirmed_not_applied'",
+      );
+    }
+    const effect_fingerprint = validateIdentifierField(
+      obj["effect_fingerprint"],
+      "effect_fingerprint",
+      HarnessValidationError,
+    );
+    const resolution_note = validateTextField(
+      obj["resolution_note"],
+      "resolution_note",
+      MAX_REASON_CHARS,
+      true,
+      HarnessValidationError,
+    );
+    const bodyObj: Record<string, unknown> = {
+      outcome,
+      effect_fingerprint,
+      resolution_note,
+    };
+    const rawReceipt = obj["receipt_id"];
+    if (rawReceipt !== undefined && rawReceipt !== null) {
+      bodyObj["receipt_id"] = validateIdentifierField(
+        rawReceipt,
+        "receipt_id",
+        HarnessValidationError,
+      );
+    }
+    const payloadBytes = serializeBoundedJson(bodyObj, MAX_REQUEST_BYTES);
+    const { parsed } = await this.#requestJson({
+      method: "POST",
+      path: `/v1/actions/${encodedId}/resolve`,
+      body: payloadBytes,
+      isProtected: true,
+      expectedStatuses: [200],
+      signal,
+      payloadSecrets: [resolution_note],
+    });
+    return validateActionResolveResponse(parsed);
+  }
+
+  /**
+   * `GET /v1/audit-events` — Read tenant-scoped paged append-only audit events.
+   */
+  async listAuditEvents(
+    options?: AuditEventListOptions,
+    signal?: AbortSignal,
+  ): Promise<AuditEventListResponse> {
+    const query = new URLSearchParams();
+    if (options !== undefined) {
+      if (options.since_event_id !== undefined) {
+        query.set(
+          "since_event_id",
+          String(validateNonNegativeInt(options.since_event_id, "since_event_id", HarnessValidationError)),
+        );
+      }
+      if (options.limit !== undefined) {
+        const limit = validateNonNegativeInt(options.limit, "limit", HarnessValidationError);
+        if (limit < 1 || limit > 500) {
+          throw new HarnessValidationError("limit must be between 1 and 500");
+        }
+        query.set("limit", String(limit));
+      }
+      if (options.action_id !== undefined) {
+        query.set(
+          "action_id",
+          validateIdentifierField(options.action_id, "action_id", HarnessValidationError),
+        );
+      }
+    }
+    const qs = query.toString();
+    const { parsed } = await this.#requestJson({
+      method: "GET",
+      path: qs.length > 0 ? `/v1/audit-events?${qs}` : "/v1/audit-events",
+      isProtected: true,
+      expectedStatuses: [200],
+      signal,
+    });
+    return validateAuditEventListResponse(parsed);
   }
 
   /**

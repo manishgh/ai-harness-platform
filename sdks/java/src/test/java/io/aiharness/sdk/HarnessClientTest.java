@@ -395,8 +395,64 @@ public final class HarnessClientTest {
                     }
                     return;
                 }
+                if ("GET".equals(exchange.getRequestMethod()) && "/v1/actions".equals(path)) {
+                    String query = exchange.getRequestURI().getQuery();
+                    boolean leakNote = query != null && query.contains("cursor=leak_note");
+                    String extra = leakNote ? ",\"note\":\"LEAKED\"" : "";
+                    byte[] body = ("{\"items\":[{\"action_id\":\"act_java_m1\",\"idempotency_key\":\"idem-jm1\",\"status\":\"manual\","
+                            + "\"action_type\":\"helpdesk.internal_note.v1\",\"target_id\":\"TICKET-99\",\"ticket_revision\":\"rev-1\","
+                            + "\"actor\":\"actor-1\",\"reviewer\":\"reviewer-2\",\"policy_version\":\"pol-v1\","
+                            + "\"effect_fingerprint\":\"fp-java-1\",\"receipt_id\":null,\"reason\":\"escalated\","
+                            + "\"reconcile_attempts\":4,\"manual_resolver_1\":\"op-1\",\"manual_resolver_2\":null,"
+                            + "\"expires_at\":\"2026-12-30T23:59:59Z\",\"dispatch_expires_at\":\"2026-12-31T00:15:00Z\","
+                            + "\"created_at\":\"2026-12-30T23:44:59Z\",\"updated_at\":\"2026-12-30T23:50:00Z\"" + extra + "}],"
+                            + "\"next_cursor\":\"cur_j2\"}")
+                            .getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, body.length);
+                    try (OutputStream os = exchange.getResponseBody()) {
+                        os.write(body);
+                    }
+                    return;
+                }
+                if ("POST".equals(exchange.getRequestMethod()) && "/v1/actions/act_java_m1/resolve".equals(path)) {
+                    String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                    if (reqBody.contains("confirmed_not_applied")) {
+                        byte[] body = ("{\"action_id\":\"act_java_m1\",\"status\":\"resolved_not_applied\","
+                                + "\"manual_resolver_1\":\"op-1\",\"manual_resolver_2\":\"op-2\","
+                                + "\"receipt_id\":null,\"resolution_note\":\"Verified absent in helpdesk\","
+                                + "\"awaiting_second_operator\":false,\"updated_at\":\"2026-12-30T23:55:00Z\"}")
+                                .getBytes(StandardCharsets.UTF_8);
+                        exchange.sendResponseHeaders(200, body.length);
+                        try (OutputStream os = exchange.getResponseBody()) {
+                            os.write(body);
+                        }
+                        return;
+                    }
+                    byte[] err = "{\"error\":\"dual_control_violation\",\"detail\":\"Rejected SECRET_JAVA_RES_NOTE with SECRET_JWT_TOKEN_888\"}"
+                            .getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(403, err.length);
+                    try (OutputStream os = exchange.getResponseBody()) {
+                        os.write(err);
+                    }
+                    return;
+                }
                 exchange.sendResponseHeaders(404, -1);
                 exchange.close();
+            });
+
+            server.createContext("/v1/audit-events", exchange -> {
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.getResponseHeaders().add("Cache-Control", "no-store");
+                byte[] body = ("{\"items\":[{\"event_id\":55,\"event_uuid\":\"evt-j55\",\"occurred_at\":\"2026-12-30T23:55:00Z\","
+                        + "\"tenant\":\"tenant-a\",\"actor_role\":\"api\",\"event_type\":\"action.manual_resolved\","
+                        + "\"run_id\":null,\"action_id\":\"act_java_m1\",\"subject\":\"op-2\",\"policy_version\":\"pol-v1\","
+                        + "\"effect_fingerprint\":\"fp-java-1\",\"outcome\":\"resolved_not_applied\","
+                        + "\"metadata\":{\"resolver_2\":\"op-2\"}}],\"next_since_event_id\":55}")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(body);
+                }
             });
 
             ExecutorService serverExecutor = Executors.newFixedThreadPool(2);
@@ -436,6 +492,41 @@ public final class HarnessClientTest {
                             "act_java_1",
                             new HarnessModels.ActionReviewRequest(ReviewDecision.APPROVE, "fp-java-1", "pol-v1", "LGTM"));
                     check(rev.status() == ActionStatus.QUEUED && "reviewer-2".equals(rev.reviewer()), "review action");
+
+                    // Release 2: Reviewer Inbox, fail-closed note-leak check, Dual-Control Resolution, Audit Events
+                    HarnessModels.ActionListResponse inbox = client.listActions(
+                            new HarnessModels.ListActionsOptions(ActionStatus.MANUAL, 25, "cur_j1"));
+                    check(inbox.items().size() == 1 && inbox.items().get(0).status() == ActionStatus.MANUAL, "list actions");
+                    check(inbox.items().get(0).reconcileAttempts() == 4 && "cur_j2".equals(inbox.nextCursor()), "inbox fields");
+                    expectThrows(
+                            HarnessTransportException.class,
+                            () -> client.listActions(new HarnessModels.ListActionsOptions(ActionStatus.MANUAL, 10, "leak_note")),
+                            "inbox rejects leaked note field");
+
+                    HarnessModels.ActionResolveResponse res = client.resolveManualAction(
+                            "act_java_m1",
+                            new HarnessModels.ActionResolveRequest(
+                                    ManualResolutionOutcome.CONFIRMED_NOT_APPLIED,
+                                    "fp-java-1",
+                                    "Verified absent in helpdesk"));
+                    check(res.status() == ActionStatus.RESOLVED_NOT_APPLIED && !res.awaitingSecondOperator(), "resolve manual");
+
+                    HarnessApiException res403 = expectThrows(
+                            HarnessApiException.class,
+                            () -> client.resolveManualAction(
+                                    "act_java_m1",
+                                    new HarnessModels.ActionResolveRequest(
+                                            ManualResolutionOutcome.CONFIRMED_APPLIED,
+                                            "fp-java-1",
+                                            "rcpt-1",
+                                            "SECRET_JAVA_RES_NOTE")),
+                            "dual control 403");
+                    check(res403.statusCode() == 403 && !res403.getMessage().contains("SECRET_JAVA_RES_NOTE"), "resolve note scrubbed");
+
+                    HarnessModels.AuditEventListResponse audits = client.listAuditEvents(
+                            new HarnessModels.ListAuditEventsOptions(10L, 50, "act_java_m1"));
+                    check(audits.items().size() == 1 && audits.items().get(0).eventId() == 55L, "audit events");
+                    check(Long.valueOf(55L).equals(audits.nextSinceEventId()), "audit next cursor");
                     passed++;
 
                     // 2. Reject 302 redirect (zero redirects)

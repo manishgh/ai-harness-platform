@@ -456,7 +456,7 @@ def test_07_expiry_pending_and_queued(harness_env, mint_jwt, clock) -> None:
     )
     assert rv2.status_code == 200
 
-    # Advance past 15-minute window
+    # Advance past 15-minute review window: pending p1 expires, while approved p2 stays within its 30m dispatch window
     clock.advance(901)
 
     # Review of expired pending action fails closed (409)
@@ -470,6 +470,9 @@ def test_07_expiry_pending_and_queued(harness_env, mint_jwt, clock) -> None:
         headers=_auth_header(mint_jwt(sub="reviewer-1")),
     )
     assert rv1.status_code == 409
+
+    # Advance past the 30-minute dispatch window (total 1801s since approval)
+    clock.advance(900)
 
     # Worker sweeps expired queued action without calling connector
     assert stack["worker"].process_once() is None

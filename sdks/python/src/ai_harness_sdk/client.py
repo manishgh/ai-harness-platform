@@ -22,7 +22,7 @@ import socket
 import ssl
 from types import MappingProxyType, TracebackType
 from typing import Any, Final, Never
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from ai_harness_sdk.errors import (
     HarnessAPIError,
@@ -43,15 +43,22 @@ from ai_harness_sdk.types import (
     MAX_REASON_CHARS,
     MAX_REQUEST_BYTES,
     ActionInspectionResponse,
+    ActionListResponse,
     ActionProposalRequest,
     ActionProposalResponse,
+    ActionResolveRequest,
+    ActionResolveResponse,
     ActionReviewRequest,
     ActionReviewResponse,
     ActionStatus,
+    ActionSummaryItem,
+    AuditEventItem,
+    AuditEventListResponse,
     ClientConfig,
     HealthResponse,
     InferenceRequest,
     InferenceResponse,
+    ManualResolutionOutcome,
     ReadinessResponse,
     ReviewDecision,
     TokenProvider,
@@ -86,6 +93,9 @@ _APPROVED_TLS_VERSIONS: Final[frozenset[str]] = frozenset({"TLSv1.2", "TLSv1.3"}
 _VALID_ACTION_STATUSES: Final[frozenset[str]] = frozenset(s.value for s in ActionStatus)
 _VALID_REVIEW_DECISIONS: Final[frozenset[str]] = frozenset(
     d.value for d in ReviewDecision
+)
+_VALID_MANUAL_OUTCOMES: Final[frozenset[str]] = frozenset(
+    o.value for o in ManualResolutionOutcome
 )
 
 _INFERENCE_REQUEST_KEYS: Final[frozenset[str]] = frozenset(
@@ -161,6 +171,80 @@ _ACTION_REVIEW_RESPONSE_KEYS: Final[frozenset[str]] = frozenset(
         "effect_fingerprint",
         "reviewed_at",
     }
+)
+_ACTION_SUMMARY_REQUIRED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "action_id",
+        "idempotency_key",
+        "status",
+        "action_type",
+        "target_id",
+        "ticket_revision",
+        "actor",
+        "policy_version",
+        "effect_fingerprint",
+        "expires_at",
+        "created_at",
+        "updated_at",
+    }
+)
+_ACTION_SUMMARY_ALLOWED_KEYS: Final[frozenset[str]] = (
+    _ACTION_SUMMARY_REQUIRED_KEYS
+    | frozenset(
+        {
+            "reviewer",
+            "receipt_id",
+            "reason",
+            "reconcile_attempts",
+            "manual_resolver_1",
+            "manual_resolver_2",
+            "dispatch_expires_at",
+        }
+    )
+)
+_ACTION_LIST_RESPONSE_KEYS: Final[frozenset[str]] = frozenset({"items", "next_cursor"})
+_ACTION_RESOLVE_REQUEST_KEYS: Final[frozenset[str]] = frozenset(
+    {"outcome", "effect_fingerprint", "receipt_id", "resolution_note"}
+)
+_ACTION_RESOLVE_RESPONSE_REQUIRED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "action_id",
+        "status",
+        "manual_resolver_1",
+        "awaiting_second_operator",
+        "updated_at",
+    }
+)
+_ACTION_RESOLVE_RESPONSE_ALLOWED_KEYS: Final[frozenset[str]] = (
+    _ACTION_RESOLVE_RESPONSE_REQUIRED_KEYS
+    | frozenset({"manual_resolver_2", "receipt_id", "resolution_note"})
+)
+_AUDIT_EVENT_REQUIRED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "event_id",
+        "event_uuid",
+        "occurred_at",
+        "tenant",
+        "actor_role",
+        "event_type",
+        "outcome",
+    }
+)
+_AUDIT_EVENT_ALLOWED_KEYS: Final[frozenset[str]] = (
+    _AUDIT_EVENT_REQUIRED_KEYS
+    | frozenset(
+        {
+            "run_id",
+            "action_id",
+            "subject",
+            "policy_version",
+            "effect_fingerprint",
+            "metadata",
+        }
+    )
+)
+_AUDIT_EVENT_LIST_RESPONSE_KEYS: Final[frozenset[str]] = frozenset(
+    {"items", "next_since_event_id"}
 )
 
 _DEFAULT_STATUS_ERROR_CODES: Final[dict[int, str]] = {
@@ -1058,6 +1142,369 @@ def _parse_action_review_response(
     )
 
 
+def _validate_non_negative_int(
+    value: Any,
+    field_name: str,
+    *,
+    is_response: bool,
+    status_code: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        _raise_schema_error(
+            is_response,
+            f"{field_name} must be a non-negative integer",
+            field=field_name,
+            status_code=status_code,
+        )
+    return value
+
+
+def _parse_action_summary_item(
+    obj: Any,
+    *,
+    status_code: int,
+) -> ActionSummaryItem:
+    if not isinstance(obj, Mapping):
+        raise HarnessTransportError(
+            "Invalid ActionSummaryItem: expected JSON object",
+            status_code=status_code,
+            retryable=False,
+        )
+    _check_exact_keys(
+        obj,
+        required_keys=_ACTION_SUMMARY_REQUIRED_KEYS,
+        allowed_keys=_ACTION_SUMMARY_ALLOWED_KEYS,
+        context_name="ActionSummaryItem",
+        is_response=True,
+        status_code=status_code,
+    )
+    raw_reason = obj.get("reason")
+    reason = (
+        None
+        if raw_reason is None
+        else _validate_text(
+            raw_reason,
+            "reason",
+            max_chars=MAX_REASON_CHARS,
+            require_non_blank=True,
+            is_response=True,
+            status_code=status_code,
+        )
+    )
+    raw_attempts = obj.get("reconcile_attempts", 0)
+    attempts = _validate_non_negative_int(
+        raw_attempts,
+        "reconcile_attempts",
+        is_response=True,
+        status_code=status_code,
+    )
+    return ActionSummaryItem(
+        action_id=_validate_identifier(
+            obj["action_id"], "action_id", is_response=True, status_code=status_code
+        ),
+        idempotency_key=_validate_identifier(
+            obj["idempotency_key"], "idempotency_key", is_response=True, status_code=status_code
+        ),
+        status=_validate_action_status(obj["status"], status_code=status_code),
+        action_type=_validate_identifier(
+            obj["action_type"], "action_type", is_response=True, status_code=status_code
+        ),
+        target_id=_validate_identifier(
+            obj["target_id"], "target_id", is_response=True, status_code=status_code
+        ),
+        ticket_revision=_validate_identifier(
+            obj["ticket_revision"], "ticket_revision", is_response=True, status_code=status_code
+        ),
+        actor=_validate_identifier(
+            obj["actor"], "actor", is_response=True, status_code=status_code
+        ),
+        reviewer=_validate_optional_identifier(
+            obj.get("reviewer"), "reviewer", is_response=True, status_code=status_code
+        ),
+        policy_version=_validate_identifier(
+            obj["policy_version"], "policy_version", is_response=True, status_code=status_code
+        ),
+        effect_fingerprint=_validate_identifier(
+            obj["effect_fingerprint"],
+            "effect_fingerprint",
+            is_response=True,
+            status_code=status_code,
+        ),
+        receipt_id=_validate_optional_identifier(
+            obj.get("receipt_id"), "receipt_id", is_response=True, status_code=status_code
+        ),
+        reason=reason,
+        reconcile_attempts=attempts,
+        manual_resolver_1=_validate_optional_identifier(
+            obj.get("manual_resolver_1"),
+            "manual_resolver_1",
+            is_response=True,
+            status_code=status_code,
+        ),
+        manual_resolver_2=_validate_optional_identifier(
+            obj.get("manual_resolver_2"),
+            "manual_resolver_2",
+            is_response=True,
+            status_code=status_code,
+        ),
+        expires_at=_validate_identifier(
+            obj["expires_at"], "expires_at", is_response=True, status_code=status_code
+        ),
+        dispatch_expires_at=_validate_optional_identifier(
+            obj.get("dispatch_expires_at"),
+            "dispatch_expires_at",
+            is_response=True,
+            status_code=status_code,
+        ),
+        created_at=_validate_identifier(
+            obj["created_at"], "created_at", is_response=True, status_code=status_code
+        ),
+        updated_at=_validate_identifier(
+            obj["updated_at"], "updated_at", is_response=True, status_code=status_code
+        ),
+    )
+
+
+def _parse_action_list_response(
+    obj: Mapping[str, Any],
+    *,
+    status_code: int,
+) -> ActionListResponse:
+    _check_exact_keys(
+        obj,
+        required_keys=frozenset({"items"}),
+        allowed_keys=_ACTION_LIST_RESPONSE_KEYS,
+        context_name="ActionListResponse",
+        is_response=True,
+        status_code=status_code,
+    )
+    raw_items = obj["items"]
+    if not isinstance(raw_items, list):
+        raise HarnessTransportError(
+            "Invalid response field 'items': expected JSON array",
+            status_code=status_code,
+            retryable=False,
+        )
+    items = tuple(_parse_action_summary_item(it, status_code=status_code) for it in raw_items)
+    next_cursor = _validate_optional_identifier(
+        obj.get("next_cursor"), "next_cursor", is_response=True, status_code=status_code
+    )
+    return ActionListResponse(items=items, next_cursor=next_cursor)
+
+
+def _prepare_action_resolve_request(
+    request: ActionResolveRequest | Mapping[str, Any],
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    if isinstance(request, ActionResolveRequest):
+        raw = request.to_dict()
+    elif isinstance(request, Mapping):
+        raw = dict(request)
+    else:
+        raise HarnessValidationError("request must be an ActionResolveRequest or mapping")
+
+    _check_exact_keys(
+        raw,
+        required_keys=frozenset({"outcome", "effect_fingerprint", "resolution_note"}),
+        allowed_keys=_ACTION_RESOLVE_REQUEST_KEYS,
+        context_name="ActionResolveRequest",
+        is_response=False,
+    )
+    outcome_raw = raw["outcome"]
+    if isinstance(outcome_raw, ManualResolutionOutcome):
+        outcome_str = outcome_raw.value
+    elif isinstance(outcome_raw, str) and outcome_raw in _VALID_MANUAL_OUTCOMES:
+        outcome_str = outcome_raw
+    else:
+        raise HarnessValidationError(
+            "outcome must be 'confirmed_applied' or 'confirmed_not_applied'",
+            field="outcome",
+        )
+    effect_fingerprint = _validate_identifier(
+        raw["effect_fingerprint"], "effect_fingerprint", is_response=False
+    )
+    resolution_note = _validate_text(
+        raw["resolution_note"],
+        "resolution_note",
+        max_chars=MAX_REASON_CHARS,
+        require_non_blank=True,
+        is_response=False,
+    )
+    payload: dict[str, Any] = {
+        "outcome": outcome_str,
+        "effect_fingerprint": effect_fingerprint,
+        "resolution_note": resolution_note,
+    }
+    raw_receipt = raw.get("receipt_id")
+    if raw_receipt is not None:
+        payload["receipt_id"] = _validate_identifier(
+            raw_receipt, "receipt_id", is_response=False
+        )
+    return payload, (resolution_note,)
+
+
+def _parse_action_resolve_response(
+    obj: Mapping[str, Any],
+    *,
+    status_code: int,
+) -> ActionResolveResponse:
+    _check_exact_keys(
+        obj,
+        required_keys=_ACTION_RESOLVE_RESPONSE_REQUIRED_KEYS,
+        allowed_keys=_ACTION_RESOLVE_RESPONSE_ALLOWED_KEYS,
+        context_name="ActionResolveResponse",
+        is_response=True,
+        status_code=status_code,
+    )
+    awaiting = obj["awaiting_second_operator"]
+    if not isinstance(awaiting, bool):
+        raise HarnessTransportError(
+            "Invalid response field 'awaiting_second_operator': expected strict boolean",
+            status_code=status_code,
+            retryable=False,
+        )
+    raw_note = obj.get("resolution_note")
+    res_note = (
+        None
+        if raw_note is None
+        else _validate_text(
+            raw_note,
+            "resolution_note",
+            max_chars=MAX_REASON_CHARS,
+            require_non_blank=True,
+            is_response=True,
+            status_code=status_code,
+        )
+    )
+    return ActionResolveResponse(
+        action_id=_validate_identifier(
+            obj["action_id"], "action_id", is_response=True, status_code=status_code
+        ),
+        status=_validate_action_status(obj["status"], status_code=status_code),
+        manual_resolver_1=_validate_identifier(
+            obj["manual_resolver_1"],
+            "manual_resolver_1",
+            is_response=True,
+            status_code=status_code,
+        ),
+        manual_resolver_2=_validate_optional_identifier(
+            obj.get("manual_resolver_2"),
+            "manual_resolver_2",
+            is_response=True,
+            status_code=status_code,
+        ),
+        receipt_id=_validate_optional_identifier(
+            obj.get("receipt_id"), "receipt_id", is_response=True, status_code=status_code
+        ),
+        resolution_note=res_note,
+        awaiting_second_operator=awaiting,
+        updated_at=_validate_identifier(
+            obj["updated_at"], "updated_at", is_response=True, status_code=status_code
+        ),
+    )
+
+
+def _parse_audit_event_item(
+    obj: Any,
+    *,
+    status_code: int,
+) -> AuditEventItem:
+    if not isinstance(obj, Mapping):
+        raise HarnessTransportError(
+            "Invalid AuditEventItem: expected JSON object",
+            status_code=status_code,
+            retryable=False,
+        )
+    _check_exact_keys(
+        obj,
+        required_keys=_AUDIT_EVENT_REQUIRED_KEYS,
+        allowed_keys=_AUDIT_EVENT_ALLOWED_KEYS,
+        context_name="AuditEventItem",
+        is_response=True,
+        status_code=status_code,
+    )
+    raw_meta = obj.get("metadata", {})
+    if not isinstance(raw_meta, Mapping):
+        raise HarnessTransportError(
+            "Invalid response field 'metadata': expected JSON object",
+            status_code=status_code,
+            retryable=False,
+        )
+    return AuditEventItem(
+        event_id=_validate_non_negative_int(
+            obj["event_id"], "event_id", is_response=True, status_code=status_code
+        ),
+        event_uuid=_validate_identifier(
+            obj["event_uuid"], "event_uuid", is_response=True, status_code=status_code
+        ),
+        occurred_at=_validate_identifier(
+            obj["occurred_at"], "occurred_at", is_response=True, status_code=status_code
+        ),
+        tenant=_validate_identifier(
+            obj["tenant"], "tenant", is_response=True, status_code=status_code
+        ),
+        actor_role=_validate_identifier(
+            obj["actor_role"], "actor_role", is_response=True, status_code=status_code
+        ),
+        event_type=_validate_identifier(
+            obj["event_type"], "event_type", is_response=True, status_code=status_code
+        ),
+        outcome=_validate_identifier(
+            obj["outcome"], "outcome", is_response=True, status_code=status_code
+        ),
+        run_id=_validate_optional_identifier(
+            obj.get("run_id"), "run_id", is_response=True, status_code=status_code
+        ),
+        action_id=_validate_optional_identifier(
+            obj.get("action_id"), "action_id", is_response=True, status_code=status_code
+        ),
+        subject=_validate_optional_identifier(
+            obj.get("subject"), "subject", is_response=True, status_code=status_code
+        ),
+        policy_version=_validate_optional_identifier(
+            obj.get("policy_version"), "policy_version", is_response=True, status_code=status_code
+        ),
+        effect_fingerprint=_validate_optional_identifier(
+            obj.get("effect_fingerprint"),
+            "effect_fingerprint",
+            is_response=True,
+            status_code=status_code,
+        ),
+        metadata=MappingProxyType(dict(raw_meta)),
+    )
+
+
+def _parse_audit_event_list_response(
+    obj: Mapping[str, Any],
+    *,
+    status_code: int,
+) -> AuditEventListResponse:
+    _check_exact_keys(
+        obj,
+        required_keys=frozenset({"items"}),
+        allowed_keys=_AUDIT_EVENT_LIST_RESPONSE_KEYS,
+        context_name="AuditEventListResponse",
+        is_response=True,
+        status_code=status_code,
+    )
+    raw_items = obj["items"]
+    if not isinstance(raw_items, list):
+        raise HarnessTransportError(
+            "Invalid response field 'items': expected JSON array",
+            status_code=status_code,
+            retryable=False,
+        )
+    items = tuple(_parse_audit_event_item(it, status_code=status_code) for it in raw_items)
+    raw_next = obj.get("next_since_event_id")
+    next_id = (
+        None
+        if raw_next is None
+        else _validate_non_negative_int(
+            raw_next, "next_since_event_id", is_response=True, status_code=status_code
+        )
+    )
+    return AuditEventListResponse(items=items, next_since_event_id=next_id)
+
+
 def _parse_health_response(
     obj: Mapping[str, Any],
     *,
@@ -1426,6 +1873,92 @@ class HarnessClient:
             secrets=review_secrets,
         )
         return _parse_action_review_response(parsed, status_code=status_code)
+
+    def list_actions(
+        self,
+        *,
+        status: ActionStatus | str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> ActionListResponse:
+        """Execute ``GET /v1/actions`` (Reviewer Inbox; never returns decrypted notes)."""
+        params: dict[str, str] = {}
+        if status is not None:
+            status_str = status.value if isinstance(status, ActionStatus) else status
+            if not isinstance(status_str, str) or status_str not in _VALID_ACTION_STATUSES:
+                raise HarnessValidationError("Invalid ActionStatus filter", field="status")
+            params["status"] = status_str
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 200):
+                raise HarnessValidationError(
+                    "limit must be an integer between 1 and 200", field="limit"
+                )
+            params["limit"] = str(limit)
+        if cursor is not None:
+            params["cursor"] = _validate_identifier(cursor, "cursor", is_response=False)
+
+        rel_path = f"/v1/actions?{urlencode(params)}" if params else "/v1/actions"
+        parsed, status_code = self._execute_json(
+            method="GET",
+            rel_path=rel_path,
+            body=None,
+            protected=True,
+            expected_statuses=(200,),
+            secrets=(),
+        )
+        return _parse_action_list_response(parsed, status_code=status_code)
+
+    def resolve_manual_action(
+        self,
+        action_id: str,
+        request: ActionResolveRequest | Mapping[str, Any],
+    ) -> ActionResolveResponse:
+        """Execute ``POST /v1/actions/{action_id}/resolve`` for dual-control manual resolution."""
+        encoded_id = _validate_action_id_param(action_id)
+        payload_dict, resolve_secrets = _prepare_action_resolve_request(request)
+        body_bytes = dumps_bounded_json(payload_dict, max_bytes=MAX_REQUEST_BYTES)
+        parsed, status_code = self._execute_json(
+            method="POST",
+            rel_path=f"/v1/actions/{encoded_id}/resolve",
+            body=body_bytes,
+            protected=True,
+            expected_statuses=(200,),
+            secrets=resolve_secrets,
+        )
+        return _parse_action_resolve_response(parsed, status_code=status_code)
+
+    def list_audit_events(
+        self,
+        *,
+        since_event_id: int | None = None,
+        limit: int | None = None,
+        action_id: str | None = None,
+    ) -> AuditEventListResponse:
+        """Execute ``GET /v1/audit-events`` for tenant-scoped paged append-only audit events."""
+        params: dict[str, str] = {}
+        if since_event_id is not None:
+            params["since_event_id"] = str(
+                _validate_non_negative_int(since_event_id, "since_event_id", is_response=False)
+            )
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 500):
+                raise HarnessValidationError(
+                    "limit must be an integer between 1 and 500", field="limit"
+                )
+            params["limit"] = str(limit)
+        if action_id is not None:
+            params["action_id"] = _validate_identifier(action_id, "action_id", is_response=False)
+
+        rel_path = f"/v1/audit-events?{urlencode(params)}" if params else "/v1/audit-events"
+        parsed, status_code = self._execute_json(
+            method="GET",
+            rel_path=rel_path,
+            body=None,
+            protected=True,
+            expected_statuses=(200,),
+            secrets=(),
+        )
+        return _parse_audit_event_list_response(parsed, status_code=status_code)
 
     def healthz(self) -> HealthResponse:
         """Execute ``GET /healthz`` liveness probe (independent of database readiness)."""

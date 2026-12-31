@@ -128,6 +128,24 @@ groups:
             60 seconds to be claimed and dispatched by harness-worker for 2 minutes.
             Inspect worker replica health, database contention, and connector latency.
 
+      - alert: HarnessManualCaseReviewRequired
+        expr: |
+          max(harness_actions_manual) > 0
+          or max(harness_actions_status_count{status="manual"}) > 0
+        for: 0m
+        labels:
+          service: ai-harness
+          component: worker
+          severity: critical
+          page: "true"
+        annotations:
+          summary: "Action escalated to manual review after 4 inconclusive read-only checks"
+          description: >-
+            An ambiguous action exhausted automatic read-only reconciliation checks
+            (10s, 30s, 120s, 300s) without a matching confirmed receipt and entered
+            'manual' status. Resolve via dual-control audited POST /v1/actions/{id}/resolve
+            (never re-queue or resubmit).
+
       - alert: HarnessUnknownReceiptPersisting
         expr: |
           max(harness_actions_unknown) > 0

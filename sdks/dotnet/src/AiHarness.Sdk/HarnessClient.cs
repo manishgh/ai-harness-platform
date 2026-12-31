@@ -98,6 +98,70 @@ public sealed class HarnessClient : IDisposable
         "reviewed_at",
     };
 
+    private static readonly HashSet<string> ActionSummaryItemKeys = new(StringComparer.Ordinal)
+    {
+        "action_id",
+        "idempotency_key",
+        "status",
+        "action_type",
+        "target_id",
+        "ticket_revision",
+        "actor",
+        "reviewer",
+        "policy_version",
+        "effect_fingerprint",
+        "receipt_id",
+        "reason",
+        "reconcile_attempts",
+        "manual_resolver_1",
+        "manual_resolver_2",
+        "expires_at",
+        "dispatch_expires_at",
+        "created_at",
+        "updated_at",
+    };
+
+    private static readonly HashSet<string> ActionListResponseKeys = new(StringComparer.Ordinal)
+    {
+        "items",
+        "next_cursor",
+    };
+
+    private static readonly HashSet<string> ActionResolveResponseKeys = new(StringComparer.Ordinal)
+    {
+        "action_id",
+        "status",
+        "manual_resolver_1",
+        "manual_resolver_2",
+        "receipt_id",
+        "resolution_note",
+        "awaiting_second_operator",
+        "updated_at",
+    };
+
+    private static readonly HashSet<string> AuditEventItemKeys = new(StringComparer.Ordinal)
+    {
+        "event_id",
+        "event_uuid",
+        "occurred_at",
+        "tenant",
+        "actor_role",
+        "event_type",
+        "run_id",
+        "action_id",
+        "subject",
+        "policy_version",
+        "effect_fingerprint",
+        "outcome",
+        "metadata",
+    };
+
+    private static readonly HashSet<string> AuditEventListResponseKeys = new(StringComparer.Ordinal)
+    {
+        "items",
+        "next_since_event_id",
+    };
+
     private static readonly HashSet<string> HealthResponseKeys = new(StringComparer.Ordinal)
     {
         "status",
@@ -579,6 +643,165 @@ public sealed class HarnessClient : IDisposable
 
         using JsonDocument doc = ParseServerJsonObject(rawBody, statusCode, sensitiveValues);
         return ParseActionReviewResponse(doc.RootElement, statusCode, sensitiveValues);
+    }
+
+    /// <summary>
+    /// Executes <c>GET /v1/actions</c> (Reviewer Inbox; never returns decrypted notes).
+    /// </summary>
+    public async Task<ActionListResponse> ListActionsAsync(
+        ListActionsOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+
+        var queryParts = new List<string>(3);
+        if (options is not null)
+        {
+            if (options.Status is not null)
+            {
+                if (!ActionStatus.IsValid(options.Status))
+                {
+                    throw new HarnessValidationException("Invalid action status filter.", "status");
+                }
+                queryParts.Add("status=" + Uri.EscapeDataString(options.Status));
+            }
+            if (options.Limit is int limit)
+            {
+                if (limit < 1 || limit > 200)
+                {
+                    throw new HarnessValidationException("limit must be between 1 and 200.", "limit");
+                }
+                queryParts.Add("limit=" + limit.ToString(CultureInfo.InvariantCulture));
+            }
+            if (options.Cursor is not null)
+            {
+                ValidateRequestIdentifier(options.Cursor, "cursor");
+                queryParts.Add("cursor=" + Uri.EscapeDataString(options.Cursor));
+            }
+        }
+
+        string path = queryParts.Count > 0 ? "/v1/actions?" + string.Join('&', queryParts) : "/v1/actions";
+        (byte[] rawBody, int statusCode, string?[] sensitiveValues) = await SendJsonAsync(
+            HttpMethod.Get,
+            path,
+            bodyBytes: null,
+            isProtected: true,
+            payloadSecret: null,
+            expectedStatuses: [200],
+            cancellationToken).ConfigureAwait(false);
+
+        using JsonDocument doc = ParseServerJsonObject(rawBody, statusCode, sensitiveValues);
+        return ParseActionListResponse(doc.RootElement, statusCode, sensitiveValues);
+    }
+
+    /// <summary>
+    /// Executes <c>POST /v1/actions/{action_id}/resolve</c> for dual-control manual resolution.
+    /// </summary>
+    public async Task<ActionResolveResponse> ResolveManualActionAsync(
+        string actionId,
+        ActionResolveRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+
+        string encodedId = ValidateAndEncodeActionId(actionId);
+        if (request is null)
+        {
+            throw new HarnessValidationException("ActionResolveRequest must not be null.", nameof(request));
+        }
+        if (!ManualResolutionOutcome.IsValid(request.Outcome))
+        {
+            throw new HarnessValidationException(
+                "outcome must be 'confirmed_applied' or 'confirmed_not_applied'.",
+                "outcome");
+        }
+        ValidateRequestIdentifier(request.EffectFingerprint, "effect_fingerprint");
+        if (request.ReceiptId is not null)
+        {
+            ValidateRequestIdentifier(request.ReceiptId, "receipt_id");
+        }
+        ValidateRequestText(
+            request.ResolutionNote,
+            "resolution_note",
+            HarnessConstants.MaxReasonChars,
+            requireNonBlank: true);
+
+        byte[] payloadBytes = StrictJson.SerializeBounded(
+            writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("outcome", request.Outcome);
+                writer.WriteString("effect_fingerprint", request.EffectFingerprint);
+                if (request.ReceiptId is not null)
+                {
+                    writer.WriteString("receipt_id", request.ReceiptId);
+                }
+                writer.WriteString("resolution_note", request.ResolutionNote);
+                writer.WriteEndObject();
+            },
+            HarnessConstants.MaxRequestBytes);
+
+        string path = string.Concat("/v1/actions/", encodedId, "/resolve");
+        (byte[] rawBody, int statusCode, string?[] sensitiveValues) = await SendJsonAsync(
+            HttpMethod.Post,
+            path,
+            payloadBytes,
+            isProtected: true,
+            payloadSecret: request.ResolutionNote,
+            expectedStatuses: [200],
+            cancellationToken).ConfigureAwait(false);
+
+        using JsonDocument doc = ParseServerJsonObject(rawBody, statusCode, sensitiveValues);
+        return ParseActionResolveResponse(doc.RootElement, statusCode, sensitiveValues);
+    }
+
+    /// <summary>
+    /// Executes <c>GET /v1/audit-events</c> for tenant-scoped paged append-only audit events.
+    /// </summary>
+    public async Task<AuditEventListResponse> ListAuditEventsAsync(
+        ListAuditEventsOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+
+        var queryParts = new List<string>(3);
+        if (options is not null)
+        {
+            if (options.SinceEventId is long sinceId)
+            {
+                if (sinceId < 0)
+                {
+                    throw new HarnessValidationException("since_event_id must be non-negative.", "since_event_id");
+                }
+                queryParts.Add("since_event_id=" + sinceId.ToString(CultureInfo.InvariantCulture));
+            }
+            if (options.Limit is int limit)
+            {
+                if (limit < 1 || limit > 500)
+                {
+                    throw new HarnessValidationException("limit must be between 1 and 500.", "limit");
+                }
+                queryParts.Add("limit=" + limit.ToString(CultureInfo.InvariantCulture));
+            }
+            if (options.ActionId is not null)
+            {
+                ValidateRequestIdentifier(options.ActionId, "action_id");
+                queryParts.Add("action_id=" + Uri.EscapeDataString(options.ActionId));
+            }
+        }
+
+        string path = queryParts.Count > 0 ? "/v1/audit-events?" + string.Join('&', queryParts) : "/v1/audit-events";
+        (byte[] rawBody, int statusCode, string?[] sensitiveValues) = await SendJsonAsync(
+            HttpMethod.Get,
+            path,
+            bodyBytes: null,
+            isProtected: true,
+            payloadSecret: null,
+            expectedStatuses: [200],
+            cancellationToken).ConfigureAwait(false);
+
+        using JsonDocument doc = ParseServerJsonObject(rawBody, statusCode, sensitiveValues);
+        return ParseAuditEventListResponse(doc.RootElement, statusCode, sensitiveValues);
     }
 
     /// <summary>
@@ -1290,6 +1513,210 @@ public sealed class HarnessClient : IDisposable
             PolicyVersion: policyVersion,
             EffectFingerprint: effectFingerprint,
             ReviewedAt: reviewedAt);
+    }
+
+    private static ActionSummaryItem ParseActionSummaryItem(
+        JsonElement item,
+        int statusCode,
+        ReadOnlySpan<string?> sensitiveValues)
+    {
+        if (item.ValueKind != JsonValueKind.Object)
+        {
+            throw new HarnessTransportException(
+                "ActionSummaryItem must be a JSON object.",
+                statusCode: statusCode,
+                retryable: false,
+                sensitiveValues: sensitiveValues);
+        }
+        AssertExactObjectKeys(item, ActionSummaryItemKeys, "ActionSummaryItem", statusCode, sensitiveValues);
+
+        int attempts = 0;
+        if (item.TryGetProperty("reconcile_attempts", out JsonElement attProp) && attProp.ValueKind != JsonValueKind.Null)
+        {
+            if (attProp.ValueKind != JsonValueKind.Number || !attProp.TryGetInt32(out attempts) || attempts < 0)
+            {
+                throw new HarnessTransportException(
+                    "Server response field 'reconcile_attempts' must be a non-negative integer.",
+                    statusCode: statusCode,
+                    retryable: false,
+                    sensitiveValues: sensitiveValues);
+            }
+        }
+
+        return new ActionSummaryItem(
+            ActionId: ReadRequiredServerIdentifier(item, "action_id", statusCode, sensitiveValues),
+            IdempotencyKey: ReadRequiredServerIdentifier(item, "idempotency_key", statusCode, sensitiveValues),
+            Status: ReadRequiredServerActionStatus(item, "status", statusCode, sensitiveValues),
+            ActionType: ReadRequiredServerIdentifier(item, "action_type", statusCode, sensitiveValues),
+            TargetId: ReadRequiredServerIdentifier(item, "target_id", statusCode, sensitiveValues),
+            TicketRevision: ReadRequiredServerIdentifier(item, "ticket_revision", statusCode, sensitiveValues),
+            Actor: ReadRequiredServerIdentifier(item, "actor", statusCode, sensitiveValues),
+            Reviewer: ReadOptionalServerIdentifier(item, "reviewer", statusCode, sensitiveValues),
+            PolicyVersion: ReadRequiredServerIdentifier(item, "policy_version", statusCode, sensitiveValues),
+            EffectFingerprint: ReadRequiredServerIdentifier(item, "effect_fingerprint", statusCode, sensitiveValues),
+            ReceiptId: ReadOptionalServerIdentifier(item, "receipt_id", statusCode, sensitiveValues),
+            Reason: ReadOptionalServerText(item, "reason", HarnessConstants.MaxReasonChars, requireNonBlank: true, statusCode, sensitiveValues),
+            ReconcileAttempts: attempts,
+            ManualResolver1: ReadOptionalServerIdentifier(item, "manual_resolver_1", statusCode, sensitiveValues),
+            ManualResolver2: ReadOptionalServerIdentifier(item, "manual_resolver_2", statusCode, sensitiveValues),
+            ExpiresAt: ReadRequiredServerIdentifier(item, "expires_at", statusCode, sensitiveValues),
+            DispatchExpiresAt: ReadOptionalServerIdentifier(item, "dispatch_expires_at", statusCode, sensitiveValues),
+            CreatedAt: ReadRequiredServerIdentifier(item, "created_at", statusCode, sensitiveValues),
+            UpdatedAt: ReadRequiredServerIdentifier(item, "updated_at", statusCode, sensitiveValues));
+    }
+
+    private static ActionListResponse ParseActionListResponse(
+        JsonElement root,
+        int statusCode,
+        ReadOnlySpan<string?> sensitiveValues)
+    {
+        AssertExactObjectKeys(root, ActionListResponseKeys, "ActionListResponse", statusCode, sensitiveValues);
+        if (!root.TryGetProperty("items", out JsonElement itemsProp) || itemsProp.ValueKind != JsonValueKind.Array)
+        {
+            throw new HarnessTransportException(
+                "ActionListResponse missing required array field 'items'.",
+                statusCode: statusCode,
+                retryable: false,
+                sensitiveValues: sensitiveValues);
+        }
+
+        var items = new List<ActionSummaryItem>();
+        foreach (JsonElement el in itemsProp.EnumerateArray())
+        {
+            items.Add(ParseActionSummaryItem(el, statusCode, sensitiveValues));
+        }
+
+        string? nextCursor = ReadOptionalServerIdentifier(root, "next_cursor", statusCode, sensitiveValues);
+        return new ActionListResponse(items, nextCursor);
+    }
+
+    private static ActionResolveResponse ParseActionResolveResponse(
+        JsonElement root,
+        int statusCode,
+        ReadOnlySpan<string?> sensitiveValues)
+    {
+        AssertExactObjectKeys(root, ActionResolveResponseKeys, "ActionResolveResponse", statusCode, sensitiveValues);
+
+        return new ActionResolveResponse(
+            ActionId: ReadRequiredServerIdentifier(root, "action_id", statusCode, sensitiveValues),
+            Status: ReadRequiredServerActionStatus(root, "status", statusCode, sensitiveValues),
+            ManualResolver1: ReadRequiredServerIdentifier(root, "manual_resolver_1", statusCode, sensitiveValues),
+            ManualResolver2: ReadOptionalServerIdentifier(root, "manual_resolver_2", statusCode, sensitiveValues),
+            ReceiptId: ReadOptionalServerIdentifier(root, "receipt_id", statusCode, sensitiveValues),
+            ResolutionNote: ReadOptionalServerText(root, "resolution_note", HarnessConstants.MaxReasonChars, requireNonBlank: true, statusCode, sensitiveValues),
+            AwaitingSecondOperator: ReadRequiredServerBoolean(root, "awaiting_second_operator", statusCode, sensitiveValues),
+            UpdatedAt: ReadRequiredServerIdentifier(root, "updated_at", statusCode, sensitiveValues));
+    }
+
+    private static object? ConvertJsonMetadataValue(JsonElement el) =>
+        el.ValueKind switch
+        {
+            JsonValueKind.String => el.GetString(),
+            JsonValueKind.Number => el.TryGetInt64(out long l) ? l : el.GetDouble(),
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.Null => null,
+            JsonValueKind.Array => el.EnumerateArray().Select(ConvertJsonMetadataValue).ToArray(),
+            JsonValueKind.Object => el.EnumerateObject().ToDictionary(p => p.Name, p => ConvertJsonMetadataValue(p.Value), StringComparer.Ordinal),
+            _ => null,
+        };
+
+    private static AuditEventItem ParseAuditEventItem(
+        JsonElement item,
+        int statusCode,
+        ReadOnlySpan<string?> sensitiveValues)
+    {
+        if (item.ValueKind != JsonValueKind.Object)
+        {
+            throw new HarnessTransportException(
+                "AuditEventItem must be a JSON object.",
+                statusCode: statusCode,
+                retryable: false,
+                sensitiveValues: sensitiveValues);
+        }
+        AssertExactObjectKeys(item, AuditEventItemKeys, "AuditEventItem", statusCode, sensitiveValues);
+
+        if (!item.TryGetProperty("event_id", out JsonElement idProp) ||
+            idProp.ValueKind != JsonValueKind.Number ||
+            !idProp.TryGetInt64(out long eventId) ||
+            eventId < 0)
+        {
+            throw new HarnessTransportException(
+                "AuditEventItem missing valid non-negative integer 'event_id'.",
+                statusCode: statusCode,
+                retryable: false,
+                sensitiveValues: sensitiveValues);
+        }
+
+        var metadata = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (item.TryGetProperty("metadata", out JsonElement metaProp) && metaProp.ValueKind != JsonValueKind.Null)
+        {
+            if (metaProp.ValueKind != JsonValueKind.Object)
+            {
+                throw new HarnessTransportException(
+                    "AuditEventItem field 'metadata' must be a JSON object.",
+                    statusCode: statusCode,
+                    retryable: false,
+                    sensitiveValues: sensitiveValues);
+            }
+            foreach (JsonProperty prop in metaProp.EnumerateObject())
+            {
+                metadata[prop.Name] = ConvertJsonMetadataValue(prop.Value);
+            }
+        }
+
+        return new AuditEventItem(
+            EventId: eventId,
+            EventUuid: ReadRequiredServerIdentifier(item, "event_uuid", statusCode, sensitiveValues),
+            OccurredAt: ReadRequiredServerIdentifier(item, "occurred_at", statusCode, sensitiveValues),
+            Tenant: ReadRequiredServerIdentifier(item, "tenant", statusCode, sensitiveValues),
+            ActorRole: ReadRequiredServerIdentifier(item, "actor_role", statusCode, sensitiveValues),
+            EventType: ReadRequiredServerIdentifier(item, "event_type", statusCode, sensitiveValues),
+            RunId: ReadOptionalServerIdentifier(item, "run_id", statusCode, sensitiveValues),
+            ActionId: ReadOptionalServerIdentifier(item, "action_id", statusCode, sensitiveValues),
+            Subject: ReadOptionalServerIdentifier(item, "subject", statusCode, sensitiveValues),
+            PolicyVersion: ReadOptionalServerIdentifier(item, "policy_version", statusCode, sensitiveValues),
+            EffectFingerprint: ReadOptionalServerIdentifier(item, "effect_fingerprint", statusCode, sensitiveValues),
+            Outcome: ReadRequiredServerIdentifier(item, "outcome", statusCode, sensitiveValues),
+            Metadata: metadata);
+    }
+
+    private static AuditEventListResponse ParseAuditEventListResponse(
+        JsonElement root,
+        int statusCode,
+        ReadOnlySpan<string?> sensitiveValues)
+    {
+        AssertExactObjectKeys(root, AuditEventListResponseKeys, "AuditEventListResponse", statusCode, sensitiveValues);
+        if (!root.TryGetProperty("items", out JsonElement itemsProp) || itemsProp.ValueKind != JsonValueKind.Array)
+        {
+            throw new HarnessTransportException(
+                "AuditEventListResponse missing required array field 'items'.",
+                statusCode: statusCode,
+                retryable: false,
+                sensitiveValues: sensitiveValues);
+        }
+
+        var items = new List<AuditEventItem>();
+        foreach (JsonElement el in itemsProp.EnumerateArray())
+        {
+            items.Add(ParseAuditEventItem(el, statusCode, sensitiveValues));
+        }
+
+        long? nextSince = null;
+        if (root.TryGetProperty("next_since_event_id", out JsonElement nextProp) && nextProp.ValueKind != JsonValueKind.Null)
+        {
+            if (nextProp.ValueKind != JsonValueKind.Number || !nextProp.TryGetInt64(out long val) || val < 0)
+            {
+                throw new HarnessTransportException(
+                    "AuditEventListResponse field 'next_since_event_id' must be a non-negative integer or null.",
+                    statusCode: statusCode,
+                    retryable: false,
+                    sensitiveValues: sensitiveValues);
+            }
+            nextSince = val;
+        }
+
+        return new AuditEventListResponse(items, nextSince);
     }
 
     private static HealthResponse ParseHealthResponse(

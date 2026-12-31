@@ -439,10 +439,10 @@ def harness_env(tmp_path: Path, rsa_keys: RSAKeyMaterial, clock: MutableClock):
     db_file = tmp_path / "harness.sqlite3"
     dsn = f"sqlite:///{db_file.as_posix()}"
 
-    # Apply migration twice to prove idempotency
+    # Apply migrations twice to prove idempotency (v1 + v2)
     mig_cfg = DatabaseConfig(dsn=dsn, role="migration", require_tls=False, allow_sqlite=True)
-    assert apply_migrations(mig_cfg) == ["v1"]
-    assert apply_migrations(mig_cfg) == ["v1"]
+    assert apply_migrations(mig_cfg) == ["v1", "v2"]
+    assert apply_migrations(mig_cfg) == ["v1", "v2"]
 
     enc_key_b64 = generate_encryption_key_b64()
     externals = SimulatedExternalServices()

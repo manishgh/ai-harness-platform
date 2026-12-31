@@ -25,8 +25,8 @@ jobs:
           cache: pip
       - name: Install platform and dev dependencies
         run: python -m pip install --upgrade pip && pip install -e ".[dev,postgres]"
-      - name: Run platform unit, deployment, transport, and enterprise tests
-        run: python -m pytest -v tests/test_service.py tests/test_deployment.py tests/test_transport.py tests/test_runtime_enterprise.py tests/test_enterprise_ops.py
+      - name: Run platform unit, deployment, transport, enterprise, and release 2 tests
+        run: python -m pytest -v tests/test_service.py tests/test_deployment.py tests/test_transport.py tests/test_runtime_enterprise.py tests/test_enterprise_ops.py tests/test_release2.py
       - name: Verify committed OpenAPI contract is up to date
         run: |
           harness export-openapi --out /tmp/openapi.json
@@ -85,12 +85,14 @@ jobs:
           fi
           docker exec harness-pg psql -U harness_owner -d harness -c "CREATE ROLE harness_api LOGIN PASSWORD 'api_ci_password';"
           docker exec harness-pg psql -U harness_owner -d harness -c "CREATE ROLE harness_worker LOGIN PASSWORD 'worker_ci_password';"
-      - name: Run PostgreSQL integration tests (idempotent v1, SKIP LOCKED, role grants)
+          docker exec harness-pg psql -U harness_owner -d harness -c "CREATE ROLE harness_metrics LOGIN PASSWORD 'metrics_ci_password';"
+      - name: Run PostgreSQL integration tests (idempotent v1+v2, SKIP LOCKED, commit_xid WORM, LISTEN, role grants)
         env:
           PGSSLROOTCERT: /tmp/pg-certs/server.crt
           HARNESS_PG_DSN: postgresql://harness_owner:owner_ci_password@127.0.0.1:5432/harness?sslmode=verify-full
           HARNESS_PG_API_DSN: postgresql://harness_api:api_ci_password@127.0.0.1:5432/harness?sslmode=verify-full
           HARNESS_PG_WORKER_DSN: postgresql://harness_worker:worker_ci_password@127.0.0.1:5432/harness?sslmode=verify-full
+          HARNESS_PG_METRICS_DSN: postgresql://harness_metrics:metrics_ci_password@127.0.0.1:5432/harness?sslmode=verify-full
         run: python -m pytest -v tests/test_postgres_integration.py
       - name: Cleanup PostgreSQL container
         if: always()

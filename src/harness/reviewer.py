@@ -66,7 +66,12 @@ REVIEWER_HTML: str = """<!doctype html>
   <div class="card">
     <label for="token">Reviewer RS256 Bearer Token (short-lived &le; 5m)</label>
     <input id="token" type="password" autocomplete="off" placeholder="eyJhbGciOiJSUzI1NiIs..." />
-    <label for="actionId">Action ID</label>
+    <div class="row">
+      <button class="btn-primary" onclick="loadInbox('pending')">Load Pending Inbox</button>
+      <button class="btn-primary" onclick="loadInbox('manual')">Load Manual Cases</button>
+    </div>
+    <div id="inbox" style="margin-top:0.75rem;"></div>
+    <label for="actionId">Or Inspect by Action ID</label>
     <input id="actionId" type="text" placeholder="act_..." />
     <div class="row">
       <button class="btn-primary" onclick="inspectAction()">Inspect Proposal</button>
@@ -97,6 +102,40 @@ REVIEWER_HTML: str = """<!doctype html>
 
   <script>
     let currentAction = null;
+    async function loadInbox(statusFilter) {
+      const token = document.getElementById('token').value.trim();
+      document.getElementById('status').textContent = 'Loading ' + statusFilter + ' inbox...';
+      const resp = await fetch('/proxy/list', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({token, status: statusFilter, limit: 50})
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        document.getElementById('status').textContent = 'Error ' + resp.status + ': ' + JSON.stringify(data);
+        return;
+      }
+      const box = document.getElementById('inbox');
+      box.replaceChildren();
+      if (!data.items || data.items.length === 0) {
+        box.textContent = 'No ' + statusFilter + ' actions found.';
+      } else {
+        for (const item of data.items) {
+          const btn = document.createElement('button');
+          btn.style.margin = '0.2rem 0.4rem 0.2rem 0';
+          btn.style.background = '#e2e8f0';
+          btn.style.color = '#0f172a';
+          btn.textContent = item.action_id + ' | ' + item.target_id + ' (' + item.status + ')';
+          btn.onclick = () => {
+            document.getElementById('actionId').value = item.action_id;
+            inspectAction();
+          };
+          box.appendChild(btn);
+        }
+      }
+      document.getElementById('status').textContent = 'Loaded ' + (data.items ? data.items.length : 0) + ' ' + statusFilter + ' items.';
+    }
+
     async function inspectAction() {
       const token = document.getElementById('token').value.trim();
       const actionId = document.getElementById('actionId').value.trim();
@@ -188,6 +227,26 @@ class ReviewerAPIClient:
     def close(self) -> None:
         self._client.close()
 
+    def list_actions(
+        self,
+        token: str,
+        *,
+        status: str | None = "pending",
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        params: dict[str, Any] = {"limit": limit}
+        if status:
+            params["status"] = status
+        if cursor:
+            params["cursor"] = cursor
+        r = self._client.get(
+            "/v1/actions",
+            params=params,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+        return r.status_code, loads_strict_object(r.content, max_bytes=INSPECT_MAX_RESPONSE_BYTES)
+
     def inspect(self, action_id: str, token: str) -> tuple[int, dict[str, Any]]:
         r = self._client.get(
             f"/v1/actions/{quote(action_id, safe='')}",
@@ -214,6 +273,30 @@ class ReviewerAPIClient:
             payload["reason"] = reason
         r = self._client.post(
             f"/v1/actions/{quote(action_id, safe='')}/reviews",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            json=payload,
+        )
+        return r.status_code, loads_strict_object(r.content, max_bytes=INSPECT_MAX_RESPONSE_BYTES)
+
+    def resolve_manual(
+        self,
+        *,
+        action_id: str,
+        token: str,
+        outcome: str,
+        effect_fingerprint: str,
+        resolution_note: str,
+        receipt_id: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "outcome": outcome,
+            "effect_fingerprint": effect_fingerprint,
+            "resolution_note": resolution_note,
+        }
+        if receipt_id is not None:
+            payload["receipt_id"] = receipt_id
+        r = self._client.post(
+            f"/v1/actions/{quote(action_id, safe='')}/resolve",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             json=payload,
         )
@@ -305,12 +388,26 @@ class LocalReviewerUIServer:
                     return
 
                 token = str(req.get("token", "")).strip()
-                action_id = str(req.get("action_id", "")).strip()
-                if not token or not action_id:
-                    self._send(400, "application/json", b'{"error":"missing_token_or_action_id"}')
+                if not token:
+                    self._send(400, "application/json", b'{"error":"missing_token"}')
                     return
 
                 try:
+                    if self.path == "/proxy/list":
+                        status_code, body = api_client.list_actions(
+                            token,
+                            status=req.get("status"),
+                            limit=int(req.get("limit", 50)),
+                            cursor=req.get("cursor"),
+                        )
+                        self._send(status_code, "application/json", json.dumps(body).encode("utf-8"))
+                        return
+
+                    action_id = str(req.get("action_id", "")).strip()
+                    if not action_id:
+                        self._send(400, "application/json", b'{"error":"missing_action_id"}')
+                        return
+
                     if self.path == "/proxy/inspect":
                         status, body = api_client.inspect(action_id, token)
                         self._send(status, "application/json", json.dumps(body).encode("utf-8"))
@@ -324,9 +421,19 @@ class LocalReviewerUIServer:
                             reason=req.get("reason"),
                         )
                         self._send(status, "application/json", json.dumps(body).encode("utf-8"))
+                    elif self.path == "/proxy/resolve":
+                        status, body = api_client.resolve_manual(
+                            action_id=action_id,
+                            token=token,
+                            outcome=str(req.get("outcome", "")),
+                            effect_fingerprint=str(req.get("effect_fingerprint", "")),
+                            resolution_note=str(req.get("resolution_note", "")),
+                            receipt_id=req.get("receipt_id"),
+                        )
+                        self._send(status, "application/json", json.dumps(body).encode("utf-8"))
                     else:
                         self._send(404, "application/json", b'{"error":"not_found"}')
-                except (httpx.HTTPError, StrictJSONError, PayloadTooLargeError):
+                except (httpx.HTTPError, StrictJSONError, PayloadTooLargeError, ValueError):
                     self._send(502, "application/json", b'{"error":"upstream_harness_api_error"}')
 
             def _send(self, code: int, content_type: str, body: bytes) -> None:

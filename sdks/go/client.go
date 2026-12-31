@@ -403,6 +403,162 @@ func (c *Client) ReviewAction(
 	return &out, nil
 }
 
+// ListActions executes GET /v1/actions (Reviewer Inbox; never returns decrypted notes).
+func (c *Client) ListActions(ctx context.Context, opts *ListActionsOptions) (*ActionListResponse, error) {
+	query := url.Values{}
+	if opts != nil {
+		if opts.Status != "" {
+			if !opts.Status.IsValid() {
+				return nil, &ValidationError{Field: "status", Message: "invalid action status filter"}
+			}
+			query.Set("status", string(opts.Status))
+		}
+		if opts.Limit != 0 {
+			if opts.Limit < 1 || opts.Limit > 200 {
+				return nil, &ValidationError{Field: "limit", Message: "limit must be between 1 and 200"}
+			}
+			query.Set("limit", strconv.Itoa(opts.Limit))
+		}
+		if opts.Cursor != "" {
+			if err := validateIdentifier(opts.Cursor, "cursor"); err != nil {
+				return nil, err
+			}
+			query.Set("cursor", opts.Cursor)
+		}
+	}
+	relPath := "/v1/actions"
+	if encoded := query.Encode(); encoded != "" {
+		relPath += "?" + encoded
+	}
+
+	rawResp, statusCode, err := c.doJSON(ctx, http.MethodGet, relPath, nil, true, nil, http.StatusOK)
+	if err != nil {
+		return nil, err
+	}
+
+	var out ActionListResponse
+	if err := ValidateAndDecodeStrictObject(rawResp, c.maxResponseBytes, &out); err != nil {
+		return nil, wrapResponseValidationError(statusCode, err)
+	}
+	if err := validateActionListResponse(&out); err != nil {
+		return nil, wrapResponseValidationError(statusCode, err)
+	}
+	return &out, nil
+}
+
+// ResolveManualAction executes POST /v1/actions/{action_id}/resolve for dual-control resolution.
+func (c *Client) ResolveManualAction(
+	ctx context.Context,
+	actionID string,
+	req ActionResolveRequest,
+) (*ActionResolveResponse, error) {
+	if err := validateActionID(actionID); err != nil {
+		return nil, err
+	}
+	if err := validateActionResolveRequest(req); err != nil {
+		return nil, err
+	}
+	bodyBytes, err := MarshalBoundedJSON(req, MaxRequestBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	path := "/v1/actions/" + url.PathEscape(actionID) + "/resolve"
+	rawResp, statusCode, err := c.doJSON(
+		ctx,
+		http.MethodPost,
+		path,
+		bodyBytes,
+		true,
+		[]string{req.ResolutionNote},
+		http.StatusOK,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	type wireResolve struct {
+		ActionID               string       `json:"action_id"`
+		Status                 ActionStatus `json:"status"`
+		ManualResolver1        string       `json:"manual_resolver_1"`
+		ManualResolver2        *string      `json:"manual_resolver_2,omitempty"`
+		ReceiptID              *string      `json:"receipt_id,omitempty"`
+		ResolutionNote         *string      `json:"resolution_note,omitempty"`
+		AwaitingSecondOperator *bool        `json:"awaiting_second_operator"`
+		UpdatedAt              string       `json:"updated_at"`
+	}
+	var wire wireResolve
+	if err := ValidateAndDecodeStrictObject(rawResp, c.maxResponseBytes, &wire); err != nil {
+		return nil, wrapResponseValidationError(statusCode, err)
+	}
+	if wire.AwaitingSecondOperator == nil {
+		return nil, wrapResponseValidationError(
+			statusCode,
+			&ValidationError{Field: "awaiting_second_operator", Message: "missing required boolean field"},
+		)
+	}
+	out := &ActionResolveResponse{
+		ActionID:               wire.ActionID,
+		Status:                 wire.Status,
+		ManualResolver1:        wire.ManualResolver1,
+		ManualResolver2:        wire.ManualResolver2,
+		ReceiptID:              wire.ReceiptID,
+		ResolutionNote:         wire.ResolutionNote,
+		AwaitingSecondOperator: *wire.AwaitingSecondOperator,
+		UpdatedAt:              wire.UpdatedAt,
+	}
+	if err := validateActionResolveResponse(out); err != nil {
+		return nil, wrapResponseValidationError(statusCode, err)
+	}
+	return out, nil
+}
+
+// ListAuditEvents executes GET /v1/audit-events for tenant-scoped paged append-only audit events.
+func (c *Client) ListAuditEvents(
+	ctx context.Context,
+	opts *ListAuditEventsOptions,
+) (*AuditEventListResponse, error) {
+	query := url.Values{}
+	if opts != nil {
+		if opts.SinceEventID < 0 {
+			return nil, &ValidationError{Field: "since_event_id", Message: "since_event_id must be non-negative"}
+		}
+		if opts.SinceEventID > 0 {
+			query.Set("since_event_id", strconv.FormatInt(opts.SinceEventID, 10))
+		}
+		if opts.Limit != 0 {
+			if opts.Limit < 1 || opts.Limit > 500 {
+				return nil, &ValidationError{Field: "limit", Message: "limit must be between 1 and 500"}
+			}
+			query.Set("limit", strconv.Itoa(opts.Limit))
+		}
+		if opts.ActionID != "" {
+			if err := validateIdentifier(opts.ActionID, "action_id"); err != nil {
+				return nil, err
+			}
+			query.Set("action_id", opts.ActionID)
+		}
+	}
+	relPath := "/v1/audit-events"
+	if encoded := query.Encode(); encoded != "" {
+		relPath += "?" + encoded
+	}
+
+	rawResp, statusCode, err := c.doJSON(ctx, http.MethodGet, relPath, nil, true, nil, http.StatusOK)
+	if err != nil {
+		return nil, err
+	}
+
+	var out AuditEventListResponse
+	if err := ValidateAndDecodeStrictObject(rawResp, c.maxResponseBytes, &out); err != nil {
+		return nil, wrapResponseValidationError(statusCode, err)
+	}
+	if err := validateAuditEventListResponse(&out); err != nil {
+		return nil, wrapResponseValidationError(statusCode, err)
+	}
+	return &out, nil
+}
+
 // Healthz executes GET /healthz to check API liveness (independent of database readiness).
 func (c *Client) Healthz(ctx context.Context) (*HealthResponse, error) {
 	rawResp, statusCode, err := c.doJSON(ctx, http.MethodGet, "/healthz", nil, false, nil, http.StatusOK)
@@ -1209,6 +1365,198 @@ func validateActionReviewResponse(resp *ActionReviewResponse) error {
 	}
 	if err := validateIdentifier(resp.ReviewedAt, "reviewed_at"); err != nil {
 		return err
+	}
+	return nil
+}
+
+func validateActionListResponse(resp *ActionListResponse) error {
+	if resp.Items == nil {
+		return &ValidationError{Field: "items", Message: "missing required items array"}
+	}
+	for i := range resp.Items {
+		item := &resp.Items[i]
+		if err := validateIdentifier(item.ActionID, "action_id"); err != nil {
+			return err
+		}
+		if err := validateIdentifier(item.IdempotencyKey, "idempotency_key"); err != nil {
+			return err
+		}
+		if !item.Status.IsValid() {
+			return &ValidationError{Field: "status", Message: "invalid or missing action status"}
+		}
+		if err := validateIdentifier(item.ActionType, "action_type"); err != nil {
+			return err
+		}
+		if err := validateIdentifier(item.TargetID, "target_id"); err != nil {
+			return err
+		}
+		if err := validateIdentifier(item.TicketRevision, "ticket_revision"); err != nil {
+			return err
+		}
+		if err := validateIdentifier(item.Actor, "actor"); err != nil {
+			return err
+		}
+		if item.Reviewer != nil {
+			if err := validateIdentifier(*item.Reviewer, "reviewer"); err != nil {
+				return err
+			}
+		}
+		if err := validateIdentifier(item.PolicyVersion, "policy_version"); err != nil {
+			return err
+		}
+		if err := validateIdentifier(item.EffectFingerprint, "effect_fingerprint"); err != nil {
+			return err
+		}
+		if item.ReceiptID != nil {
+			if err := validateIdentifier(*item.ReceiptID, "receipt_id"); err != nil {
+				return err
+			}
+		}
+		if item.Reason != nil {
+			if err := validateNonBlankText(*item.Reason, "reason", maxReasonRunes); err != nil {
+				return err
+			}
+		}
+		if item.ReconcileAttempts < 0 {
+			return &ValidationError{Field: "reconcile_attempts", Message: "must be non-negative"}
+		}
+		if item.ManualResolver1 != nil {
+			if err := validateIdentifier(*item.ManualResolver1, "manual_resolver_1"); err != nil {
+				return err
+			}
+		}
+		if item.ManualResolver2 != nil {
+			if err := validateIdentifier(*item.ManualResolver2, "manual_resolver_2"); err != nil {
+				return err
+			}
+		}
+		if err := validateIdentifier(item.ExpiresAt, "expires_at"); err != nil {
+			return err
+		}
+		if item.DispatchExpiresAt != nil {
+			if err := validateIdentifier(*item.DispatchExpiresAt, "dispatch_expires_at"); err != nil {
+				return err
+			}
+		}
+		if err := validateIdentifier(item.CreatedAt, "created_at"); err != nil {
+			return err
+		}
+		if err := validateIdentifier(item.UpdatedAt, "updated_at"); err != nil {
+			return err
+		}
+	}
+	if resp.NextCursor != nil {
+		if err := validateIdentifier(*resp.NextCursor, "next_cursor"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateActionResolveRequest(req ActionResolveRequest) error {
+	if !req.Outcome.IsValid() {
+		return &ValidationError{Field: "outcome", Message: "outcome must be \"confirmed_applied\" or \"confirmed_not_applied\""}
+	}
+	if err := validateIdentifier(req.EffectFingerprint, "effect_fingerprint"); err != nil {
+		return err
+	}
+	if req.ReceiptID != nil {
+		if err := validateIdentifier(*req.ReceiptID, "receipt_id"); err != nil {
+			return err
+		}
+	}
+	if err := validateNonBlankText(req.ResolutionNote, "resolution_note", maxReasonRunes); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateActionResolveResponse(resp *ActionResolveResponse) error {
+	if err := validateIdentifier(resp.ActionID, "action_id"); err != nil {
+		return err
+	}
+	if !resp.Status.IsValid() {
+		return &ValidationError{Field: "status", Message: "invalid or missing action status"}
+	}
+	if err := validateIdentifier(resp.ManualResolver1, "manual_resolver_1"); err != nil {
+		return err
+	}
+	if resp.ManualResolver2 != nil {
+		if err := validateIdentifier(*resp.ManualResolver2, "manual_resolver_2"); err != nil {
+			return err
+		}
+	}
+	if resp.ReceiptID != nil {
+		if err := validateIdentifier(*resp.ReceiptID, "receipt_id"); err != nil {
+			return err
+		}
+	}
+	if resp.ResolutionNote != nil {
+		if err := validateNonBlankText(*resp.ResolutionNote, "resolution_note", maxReasonRunes); err != nil {
+			return err
+		}
+	}
+	if err := validateIdentifier(resp.UpdatedAt, "updated_at"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateAuditEventListResponse(resp *AuditEventListResponse) error {
+	if resp.Items == nil {
+		return &ValidationError{Field: "items", Message: "missing required items array"}
+	}
+	for i := range resp.Items {
+		item := &resp.Items[i]
+		if item.EventID < 0 {
+			return &ValidationError{Field: "event_id", Message: "must be non-negative"}
+		}
+		if err := validateIdentifier(item.EventUUID, "event_uuid"); err != nil {
+			return err
+		}
+		if err := validateIdentifier(item.OccurredAt, "occurred_at"); err != nil {
+			return err
+		}
+		if err := validateIdentifier(item.Tenant, "tenant"); err != nil {
+			return err
+		}
+		if err := validateIdentifier(item.ActorRole, "actor_role"); err != nil {
+			return err
+		}
+		if err := validateIdentifier(item.EventType, "event_type"); err != nil {
+			return err
+		}
+		if item.RunID != nil {
+			if err := validateIdentifier(*item.RunID, "run_id"); err != nil {
+				return err
+			}
+		}
+		if item.ActionID != nil {
+			if err := validateIdentifier(*item.ActionID, "action_id"); err != nil {
+				return err
+			}
+		}
+		if item.Subject != nil {
+			if err := validateIdentifier(*item.Subject, "subject"); err != nil {
+				return err
+			}
+		}
+		if item.PolicyVersion != nil {
+			if err := validateIdentifier(*item.PolicyVersion, "policy_version"); err != nil {
+				return err
+			}
+		}
+		if item.EffectFingerprint != nil {
+			if err := validateIdentifier(*item.EffectFingerprint, "effect_fingerprint"); err != nil {
+				return err
+			}
+		}
+		if err := validateIdentifier(item.Outcome, "outcome"); err != nil {
+			return err
+		}
+	}
+	if resp.NextSinceEventID != nil && *resp.NextSinceEventID < 0 {
+		return &ValidationError{Field: "next_since_event_id", Message: "must be non-negative"}
 	}
 	return nil
 }

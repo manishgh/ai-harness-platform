@@ -1,8 +1,9 @@
 """Idempotent database schema migration runner enforcing strict migration-role isolation.
 
-Applies ``schema/v1.sql`` on PostgreSQL via ``psycopg`` and bootstraps the
-equivalent relational schema, partial indexes, append-only ``audit_events``
-triggers, and ``actions`` state-machine triggers on SQLite.
+Applies ``schema/v1.sql`` and additive ``schema/v2.sql`` on PostgreSQL via ``psycopg``,
+and bootstraps the equivalent relational schema, partial indexes, append-only
+``audit_events`` triggers, ``runtime_controls`` table, and ``actions`` v2 state-machine
+triggers on SQLite.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from harness.ledger import (
     normalize_postgres_dsn,
 )
 
-_SQLITE_SCHEMA_V1: str = """
+_SQLITE_SCHEMA_V1_V2: str = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version TEXT PRIMARY KEY,
     applied_at TEXT NOT NULL
@@ -49,7 +50,9 @@ CREATE TABLE IF NOT EXISTS actions (
             'sending',
             'done',
             'blocked',
-            'unknown'
+            'unknown',
+            'manual',
+            'resolved_not_applied'
         )
     ),
     receipt_id TEXT,
@@ -58,6 +61,14 @@ CREATE TABLE IF NOT EXISTS actions (
     claimed_at TEXT,
     reviewed_at TEXT,
     expires_at TEXT NOT NULL,
+    dispatch_expires_at TEXT,
+    approval_key_id TEXT,
+    approval_signature TEXT,
+    reconcile_attempts INTEGER NOT NULL DEFAULT 0,
+    next_reconcile_at TEXT,
+    manual_resolver_1 TEXT,
+    manual_resolver_2 TEXT,
+    manual_resolution_note TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (tenant, idempotency_key)
@@ -75,12 +86,23 @@ CREATE INDEX IF NOT EXISTS idx_actions_unknown
     ON actions (updated_at, action_id)
     WHERE status = 'unknown';
 
+CREATE INDEX IF NOT EXISTS idx_actions_unknown_reconcile
+    ON actions (next_reconcile_at, action_id)
+    WHERE status = 'unknown';
+
+CREATE INDEX IF NOT EXISTS idx_actions_manual
+    ON actions (updated_at, action_id)
+    WHERE status = 'manual';
+
 CREATE INDEX IF NOT EXISTS idx_actions_pending_expires
     ON actions (expires_at, action_id)
     WHERE status = 'pending';
 
 CREATE INDEX IF NOT EXISTS idx_actions_tenant_created
     ON actions (tenant, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_actions_tenant_status_created
+    ON actions (tenant, status, created_at DESC, action_id DESC);
 
 CREATE TABLE IF NOT EXISTS daily_reservations (
     tenant TEXT NOT NULL,
@@ -89,6 +111,15 @@ CREATE TABLE IF NOT EXISTS daily_reservations (
     used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
     updated_at TEXT NOT NULL,
     PRIMARY KEY (tenant, quota_date, kind)
+);
+
+CREATE TABLE IF NOT EXISTS runtime_controls (
+    scope TEXT PRIMARY KEY CHECK (scope = 'global'),
+    intake_enabled INTEGER NOT NULL DEFAULT 1 CHECK (intake_enabled IN (0, 1)),
+    dispatch_enabled INTEGER NOT NULL DEFAULT 1 CHECK (dispatch_enabled IN (0, 1)),
+    reason TEXT,
+    updated_by TEXT NOT NULL DEFAULT 'system',
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS audit_events (
@@ -146,7 +177,7 @@ DROP TRIGGER IF EXISTS trg_actions_terminal_immutable;
 CREATE TRIGGER trg_actions_terminal_immutable
 BEFORE UPDATE ON actions
 FOR EACH ROW
-WHEN OLD.status IN ('done', 'rejected', 'expired', 'blocked')
+WHEN OLD.status IN ('done', 'rejected', 'expired', 'blocked', 'resolved_not_applied')
  AND NEW.status != OLD.status
 BEGIN
     SELECT RAISE(ABORT, 'cannot transition action out of terminal status');
@@ -157,9 +188,19 @@ CREATE TRIGGER trg_actions_unknown_guard
 BEFORE UPDATE ON actions
 FOR EACH ROW
 WHEN OLD.status = 'unknown'
- AND NEW.status NOT IN ('unknown', 'done')
+ AND NEW.status NOT IN ('unknown', 'done', 'manual')
 BEGIN
-    SELECT RAISE(ABORT, 'action in unknown status may only transition to done');
+    SELECT RAISE(ABORT, 'action in unknown status may only transition to done or manual');
+END;
+
+DROP TRIGGER IF EXISTS trg_actions_manual_guard;
+CREATE TRIGGER trg_actions_manual_guard
+BEFORE UPDATE ON actions
+FOR EACH ROW
+WHEN OLD.status = 'manual'
+ AND NEW.status NOT IN ('manual', 'done', 'resolved_not_applied')
+BEGIN
+    SELECT RAISE(ABORT, 'action in manual status may only transition to done or resolved_not_applied');
 END;
 
 DROP TRIGGER IF EXISTS trg_actions_sending_guard;
@@ -211,21 +252,64 @@ WHEN NEW.tenant != OLD.tenant
   OR NEW.effect_fingerprint != OLD.effect_fingerprint
   OR NEW.encrypted_note != OLD.encrypted_note
   OR NEW.actor_sub != OLD.actor_sub
+  OR (OLD.approval_signature IS NOT NULL AND NEW.approval_signature != OLD.approval_signature)
+  OR (OLD.approval_key_id IS NOT NULL AND NEW.approval_key_id != OLD.approval_key_id)
+  OR (OLD.dispatch_expires_at IS NOT NULL AND NEW.dispatch_expires_at != OLD.dispatch_expires_at)
+  OR (OLD.manual_resolver_1 IS NOT NULL AND NEW.manual_resolver_1 != OLD.manual_resolver_1)
 BEGIN
     SELECT RAISE(ABORT, 'immutable action proposal fields cannot be modified');
 END;
 """
 
 
-def default_schema_path() -> Path:
-    """Resolve the repository/container ``schema/v1.sql`` path."""
-    repo_candidate = Path(__file__).resolve().parents[2] / "schema" / "v1.sql"
-    if repo_candidate.is_file():
+def default_schema_dir() -> Path:
+    repo_candidate = Path(__file__).resolve().parents[2] / "schema"
+    if repo_candidate.is_dir():
         return repo_candidate
-    container_candidate = Path("/app/schema/v1.sql")
-    if container_candidate.is_file():
+    container_candidate = Path("/app/schema")
+    if container_candidate.is_dir():
         return container_candidate
     return repo_candidate
+
+
+def default_schema_path() -> Path:
+    """Resolve the repository/container ``schema/v1.sql`` path."""
+    return default_schema_dir() / "v1.sql"
+
+
+def _resolve_pg_schema_files(schema_path: Path | None) -> list[tuple[str, Path]]:
+    if schema_path is not None:
+        resolved = Path(schema_path)
+        if not resolved.is_file():
+            raise ConfigError(f"Migration schema file does not exist: {resolved}")
+        return [(resolved.stem, resolved)]
+
+    schema_dir = default_schema_dir()
+    files: list[tuple[str, Path]] = []
+    for version in ("v1", "v2"):
+        candidate = schema_dir / f"{version}.sql"
+        if candidate.is_file():
+            files.append((version, candidate))
+    if not files:
+        raise ConfigError(f"PostgreSQL schema files not found in {schema_dir}")
+    return files
+
+
+def _ensure_sqlite_v2_columns(conn: sqlite3.Connection) -> None:
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(actions)").fetchall()}
+    additions = (
+        ("dispatch_expires_at", "TEXT"),
+        ("approval_key_id", "TEXT"),
+        ("approval_signature", "TEXT"),
+        ("reconcile_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("next_reconcile_at", "TEXT"),
+        ("manual_resolver_1", "TEXT"),
+        ("manual_resolver_2", "TEXT"),
+        ("manual_resolution_note", "TEXT"),
+    )
+    for col_name, col_def in additions:
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE actions ADD COLUMN {col_name} {col_def}")
 
 
 def apply_migrations(
@@ -234,20 +318,13 @@ def apply_migrations(
     *,
     pg_connect: Callable[..., Any] | None = None,
 ) -> list[str]:
-    """Apply Release 1 database migrations idempotently under ``migration`` role."""
+    """Apply database migrations (v1 + additive v2) idempotently under ``migration`` role."""
     if not isinstance(db_config, DatabaseConfig):
         raise ConfigError("apply_migrations requires a DatabaseConfig instance")
     if db_config.role != "migration":
         raise RoleViolationError(
             f"Database migrations require db.role == 'migration' (got {db_config.role!r})"
         )
-
-    if schema_path is not None:
-        resolved_schema = Path(schema_path)
-        if not resolved_schema.is_file():
-            raise ConfigError(f"Migration schema file does not exist: {resolved_schema}")
-    else:
-        resolved_schema = default_schema_path()
 
     if db_config.is_sqlite:
         target = db_config.dsn[len("sqlite:///") :]
@@ -270,24 +347,33 @@ def apply_migrations(
             if not is_memory:
                 conn.execute("PRAGMA journal_mode = WAL")
                 conn.execute("PRAGMA synchronous = FULL")
-            conn.executescript(_SQLITE_SCHEMA_V1)
+            conn.executescript(_SQLITE_SCHEMA_V1_V2)
+            _ensure_sqlite_v2_columns(conn)
             now_iso = format_utc_timestamp(datetime.now(timezone.utc))
             conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
-                ("v1", now_iso),
+                "INSERT OR IGNORE INTO runtime_controls "
+                "(scope, intake_enabled, dispatch_enabled, updated_by, updated_at) "
+                "VALUES ('global', 1, 1, 'migration', ?)",
+                (now_iso,),
             )
+            for ver in ("v1", "v2"):
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                    (ver, now_iso),
+                )
         except sqlite3.Error as exc:
-            raise LedgerError(f"Failed to apply SQLite schema migration v1: {exc}") from exc
+            raise LedgerError(f"Failed to apply SQLite schema migrations: {exc}") from exc
         finally:
             conn.close()
-        return ["v1"]
+        return ["v1", "v2"]
 
-    if not resolved_schema.is_file():
-        raise ConfigError(f"PostgreSQL schema file not found: {resolved_schema}")
-    try:
-        sql_script = resolved_schema.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ConfigError(f"Unable to read PostgreSQL schema file {resolved_schema}: {exc}") from exc
+    schema_files = _resolve_pg_schema_files(schema_path)
+    scripts: list[tuple[str, str]] = []
+    for ver, path in schema_files:
+        try:
+            scripts.append((ver, path.read_text(encoding="utf-8")))
+        except OSError as exc:
+            raise ConfigError(f"Unable to read PostgreSQL schema file {path}: {exc}") from exc
 
     connect_fn = pg_connect
     if connect_fn is None:
@@ -310,26 +396,30 @@ def apply_migrations(
     except Exception as exc:
         raise LedgerError("Failed to connect to PostgreSQL for schema migration") from exc
 
+    applied: list[str] = []
     try:
         cur = conn.cursor()
         try:
-            cur.execute(sql_script)
+            for ver, sql_script in scripts:
+                cur.execute(sql_script)
+                applied.append(ver)
             conn.commit()
         except Exception as exc:
             try:
                 conn.rollback()
             except Exception:
                 pass
-            raise LedgerError("Failed to execute PostgreSQL v1 migration script") from exc
+            raise LedgerError(f"Failed to execute PostgreSQL migration script: {exc}") from exc
         finally:
             cur.close()
     finally:
         conn.close()
 
-    return ["v1"]
+    return applied
 
 
 __all__ = [
     "apply_migrations",
+    "default_schema_dir",
     "default_schema_path",
 ]

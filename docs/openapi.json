@@ -137,6 +137,36 @@
         "title": "ActionInspectionResponse",
         "type": "object"
       },
+      "ActionListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ActionSummaryItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "ActionListResponse",
+        "type": "object"
+      },
       "ActionProposalRequest": {
         "additionalProperties": false,
         "properties": {
@@ -270,6 +300,131 @@
         "title": "ActionProposalResponse",
         "type": "object"
       },
+      "ActionResolveRequest": {
+        "additionalProperties": false,
+        "description": "Dual-control case resolution request for actions in ``manual`` status.",
+        "properties": {
+          "effect_fingerprint": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Effect Fingerprint",
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "confirmed_applied",
+              "confirmed_not_applied"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "receipt_id": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Receipt Id"
+          },
+          "resolution_note": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Resolution Note",
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome",
+          "effect_fingerprint",
+          "resolution_note"
+        ],
+        "title": "ActionResolveRequest",
+        "type": "object"
+      },
+      "ActionResolveResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "action_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Action Id",
+            "type": "string"
+          },
+          "awaiting_second_operator": {
+            "title": "Awaiting Second Operator",
+            "type": "boolean"
+          },
+          "manual_resolver_1": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Manual Resolver 1",
+            "type": "string"
+          },
+          "manual_resolver_2": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manual Resolver 2"
+          },
+          "receipt_id": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receipt Id"
+          },
+          "resolution_note": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution Note"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ActionStatus"
+          },
+          "updated_at": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action_id",
+          "status",
+          "manual_resolver_1",
+          "awaiting_second_operator",
+          "updated_at"
+        ],
+        "title": "ActionResolveResponse",
+        "type": "object"
+      },
       "ActionReviewRequest": {
         "additionalProperties": false,
         "properties": {
@@ -375,6 +530,8 @@
           "done",
           "blocked",
           "unknown",
+          "manual",
+          "resolved_not_applied",
           "pending",
           "rejected",
           "expired",
@@ -382,10 +539,340 @@
           "sending",
           "done",
           "blocked",
-          "unknown"
+          "unknown",
+          "manual",
+          "resolved_not_applied"
         ],
         "title": "ActionStatus",
         "type": "string"
+      },
+      "ActionSummaryItem": {
+        "additionalProperties": false,
+        "description": "Sanitized inbox listing item \u2014 NEVER includes decrypted internal note text.",
+        "properties": {
+          "action_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Action Id",
+            "type": "string"
+          },
+          "action_type": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Action Type",
+            "type": "string"
+          },
+          "actor": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Actor",
+            "type": "string"
+          },
+          "created_at": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Created At",
+            "type": "string"
+          },
+          "dispatch_expires_at": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dispatch Expires At"
+          },
+          "effect_fingerprint": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Effect Fingerprint",
+            "type": "string"
+          },
+          "expires_at": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Expires At",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "manual_resolver_1": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manual Resolver 1"
+          },
+          "manual_resolver_2": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manual Resolver 2"
+          },
+          "policy_version": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Policy Version",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "receipt_id": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receipt Id"
+          },
+          "reconcile_attempts": {
+            "default": 0,
+            "title": "Reconcile Attempts",
+            "type": "integer"
+          },
+          "reviewer": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ActionStatus"
+          },
+          "target_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Target Id",
+            "type": "string"
+          },
+          "ticket_revision": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Ticket Revision",
+            "type": "string"
+          },
+          "updated_at": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action_id",
+          "idempotency_key",
+          "status",
+          "action_type",
+          "target_id",
+          "ticket_revision",
+          "actor",
+          "policy_version",
+          "effect_fingerprint",
+          "expires_at",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "ActionSummaryItem",
+        "type": "object"
+      },
+      "AuditEventItem": {
+        "additionalProperties": false,
+        "properties": {
+          "action_id": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action Id"
+          },
+          "actor_role": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Actor Role",
+            "type": "string"
+          },
+          "effect_fingerprint": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effect Fingerprint"
+          },
+          "event_id": {
+            "title": "Event Id",
+            "type": "integer"
+          },
+          "event_type": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Event Type",
+            "type": "string"
+          },
+          "event_uuid": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Event Uuid",
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "title": "Metadata",
+            "type": "object"
+          },
+          "occurred_at": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Occurred At",
+            "type": "string"
+          },
+          "outcome": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Outcome",
+            "type": "string"
+          },
+          "policy_version": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Version"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject"
+          },
+          "tenant": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tenant",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id",
+          "event_uuid",
+          "occurred_at",
+          "tenant",
+          "actor_role",
+          "event_type",
+          "outcome"
+        ],
+        "title": "AuditEventItem",
+        "type": "object"
+      },
+      "AuditEventListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEventItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_since_event_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Since Event Id"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "AuditEventListResponse",
+        "type": "object"
       },
       "HTTPValidationError": {
         "properties": {
@@ -555,6 +1042,25 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/.well-known/oauth-protected-resource": {
+      "get": {
+        "operationId": "oauth_protected_resource__well_known_oauth_protected_resource_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "RFC 9728 OAuth 2.0 Protected Resource Metadata for MCP clients",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
     "/healthz": {
       "get": {
         "operationId": "healthz_healthz_get",
@@ -580,6 +1086,39 @@
         ]
       }
     },
+    "/mcp": {
+      "post": {
+        "operationId": "post_mcp_mcp_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Invalid or missing RS256 JWT"
+          },
+          "403": {
+            "description": "Policy or permission denial"
+          },
+          "413": {
+            "description": "Request exceeds 32 KiB limit"
+          }
+        },
+        "security": [
+          {
+            "BearerRS256": []
+          }
+        ],
+        "summary": "Stateless Streamable HTTP MCP JSON-RPC 2.0 endpoint (propose_private_note, get_action_status)",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
     "/readyz": {
       "get": {
         "operationId": "readyz_readyz_get",
@@ -600,6 +1139,95 @@
       }
     },
     "/v1/actions": {
+      "get": {
+        "operationId": "list_actions_v1_actions_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ActionStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActionListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Invalid or missing RS256 JWT"
+          },
+          "403": {
+            "description": "Policy or permission denial"
+          },
+          "413": {
+            "description": "Request exceeds 32 KiB limit"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerRS256": []
+          }
+        ],
+        "summary": "List tenant-scoped actions with keyset pagination (Reviewer Inbox; never returns notes)",
+        "tags": [
+          "actions"
+        ]
+      },
       "post": {
         "operationId": "post_action_v1_actions_post",
         "requestBody": {
@@ -700,6 +1328,72 @@
         ]
       }
     },
+    "/v1/actions/{action_id}/resolve": {
+      "post": {
+        "operationId": "post_action_resolve_v1_actions__action_id__resolve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "action_id",
+            "required": true,
+            "schema": {
+              "title": "Action Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActionResolveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActionResolveResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Invalid or missing RS256 JWT"
+          },
+          "403": {
+            "description": "Policy or permission denial"
+          },
+          "413": {
+            "description": "Request exceeds 32 KiB limit"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerRS256": []
+          }
+        ],
+        "summary": "Dual-control audited resolution for an action escalated to manual review",
+        "tags": [
+          "actions"
+        ]
+      }
+    },
     "/v1/actions/{action_id}/reviews": {
       "post": {
         "operationId": "post_action_review_v1_actions__action_id__reviews_post",
@@ -763,6 +1457,92 @@
         "summary": "Submit an independent approval or rejection bound to fingerprint and policy version",
         "tags": [
           "actions"
+        ]
+      }
+    },
+    "/v1/audit-events": {
+      "get": {
+        "operationId": "list_audit_events_v1_audit_events_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "since_event_id",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Since Event Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "action_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Action Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditEventListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Invalid or missing RS256 JWT"
+          },
+          "403": {
+            "description": "Policy or permission denial"
+          },
+          "413": {
+            "description": "Request exceeds 32 KiB limit"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerRS256": []
+          }
+        ],
+        "summary": "Read tenant-scoped paged append-only audit events (zero prompts, notes, or secrets)",
+        "tags": [
+          "audit"
         ]
       }
     },

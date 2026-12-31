@@ -38,7 +38,7 @@ _EMPTY_ANY_MAP: Final[Mapping[str, Any]] = MappingProxyType({})
 
 
 class ActionStatus(StrEnum):
-    """Lifecycle states of a governed Release 1 write action proposal."""
+    """Lifecycle states of a governed write action proposal."""
 
     PENDING = "pending"
     REJECTED = "rejected"
@@ -48,6 +48,8 @@ class ActionStatus(StrEnum):
     DONE = "done"
     BLOCKED = "blocked"
     UNKNOWN = "unknown"
+    MANUAL = "manual"
+    RESOLVED_NOT_APPLIED = "resolved_not_applied"
 
 
 class ReviewDecision(StrEnum):
@@ -55,6 +57,13 @@ class ReviewDecision(StrEnum):
 
     APPROVE = "approve"
     REJECT = "reject"
+
+
+class ManualResolutionOutcome(StrEnum):
+    """Dual-control resolution outcomes for ``POST /v1/actions/{action_id}/resolve``."""
+
+    CONFIRMED_APPLIED = "confirmed_applied"
+    CONFIRMED_NOT_APPLIED = "confirmed_not_applied"
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -298,6 +307,169 @@ class ActionReviewResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class ActionSummaryItem:
+    """Sanitized inbox item returned by ``GET /v1/actions`` (never includes note text)."""
+
+    action_id: str
+    idempotency_key: str
+    status: ActionStatus
+    action_type: str
+    target_id: str
+    ticket_revision: str
+    actor: str
+    policy_version: str
+    effect_fingerprint: str
+    expires_at: str
+    created_at: str
+    updated_at: str
+    reviewer: str | None = None
+    receipt_id: str | None = None
+    reason: str | None = field(default=None, repr=False)
+    reconcile_attempts: int = 0
+    manual_resolver_1: str | None = None
+    manual_resolver_2: str | None = None
+    dispatch_expires_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to a JSON-compatible dictionary matching OpenAPI schema."""
+        return {
+            "action_id": self.action_id,
+            "idempotency_key": self.idempotency_key,
+            "status": str(self.status),
+            "action_type": self.action_type,
+            "target_id": self.target_id,
+            "ticket_revision": self.ticket_revision,
+            "actor": self.actor,
+            "reviewer": self.reviewer,
+            "policy_version": self.policy_version,
+            "effect_fingerprint": self.effect_fingerprint,
+            "receipt_id": self.receipt_id,
+            "reason": self.reason,
+            "reconcile_attempts": self.reconcile_attempts,
+            "manual_resolver_1": self.manual_resolver_1,
+            "manual_resolver_2": self.manual_resolver_2,
+            "expires_at": self.expires_at,
+            "dispatch_expires_at": self.dispatch_expires_at,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ActionListResponse:
+    """Paginated response returned by ``GET /v1/actions``."""
+
+    items: tuple[ActionSummaryItem, ...]
+    next_cursor: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "items": [item.to_dict() for item in self.items],
+            "next_cursor": self.next_cursor,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ActionResolveRequest:
+    """Dual-control case resolution request for ``POST /v1/actions/{action_id}/resolve``."""
+
+    outcome: ManualResolutionOutcome | Literal["confirmed_applied", "confirmed_not_applied"]
+    effect_fingerprint: str
+    resolution_note: str = field(repr=False)
+    receipt_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "outcome": (
+                self.outcome.value
+                if isinstance(self.outcome, ManualResolutionOutcome)
+                else self.outcome
+            ),
+            "effect_fingerprint": self.effect_fingerprint,
+            "resolution_note": self.resolution_note,
+        }
+        if self.receipt_id is not None:
+            payload["receipt_id"] = self.receipt_id
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class ActionResolveResponse:
+    """Response payload returned by ``POST /v1/actions/{action_id}/resolve``."""
+
+    action_id: str
+    status: ActionStatus
+    manual_resolver_1: str
+    awaiting_second_operator: bool
+    updated_at: str
+    manual_resolver_2: str | None = None
+    receipt_id: str | None = None
+    resolution_note: str | None = field(default=None, repr=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action_id": self.action_id,
+            "status": str(self.status),
+            "manual_resolver_1": self.manual_resolver_1,
+            "manual_resolver_2": self.manual_resolver_2,
+            "receipt_id": self.receipt_id,
+            "resolution_note": self.resolution_note,
+            "awaiting_second_operator": self.awaiting_second_operator,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AuditEventItem:
+    """Sanitized append-only audit event returned by ``GET /v1/audit-events``."""
+
+    event_id: int
+    event_uuid: str
+    occurred_at: str
+    tenant: str
+    actor_role: str
+    event_type: str
+    outcome: str
+    run_id: str | None = None
+    action_id: str | None = None
+    subject: str | None = None
+    policy_version: str | None = None
+    effect_fingerprint: str | None = None
+    metadata: Mapping[str, Any] = _EMPTY_ANY_MAP
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "event_uuid": self.event_uuid,
+            "occurred_at": self.occurred_at,
+            "tenant": self.tenant,
+            "actor_role": self.actor_role,
+            "event_type": self.event_type,
+            "run_id": self.run_id,
+            "action_id": self.action_id,
+            "subject": self.subject,
+            "policy_version": self.policy_version,
+            "effect_fingerprint": self.effect_fingerprint,
+            "outcome": self.outcome,
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AuditEventListResponse:
+    """Paginated response returned by ``GET /v1/audit-events``."""
+
+    items: tuple[AuditEventItem, ...]
+    next_since_event_id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "items": [item.to_dict() for item in self.items],
+            "next_since_event_id": self.next_since_event_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class HealthResponse:
     """Response payload returned by ``GET /healthz``."""
 
@@ -370,11 +542,17 @@ class ClientConfig:
 
 __all__ = [
     "ActionInspectionResponse",
+    "ActionListResponse",
     "ActionProposalRequest",
     "ActionProposalResponse",
+    "ActionResolveRequest",
+    "ActionResolveResponse",
     "ActionReviewRequest",
     "ActionReviewResponse",
     "ActionStatus",
+    "ActionSummaryItem",
+    "AuditEventItem",
+    "AuditEventListResponse",
     "ClientConfig",
     "DEFAULT_MAX_RESPONSE_BYTES",
     "DEFAULT_TIMEOUT_SECONDS",
@@ -389,6 +567,7 @@ __all__ = [
     "MAX_PROMPT_CHARS",
     "MAX_REASON_CHARS",
     "MAX_REQUEST_BYTES",
+    "ManualResolutionOutcome",
     "ReadinessResponse",
     "ReviewDecision",
     "TokenProvider",

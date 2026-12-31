@@ -232,7 +232,7 @@ def run_dr_pitr_drill() -> dict[str, Any]:
             final_rec.status == ActionStatus.DONE
             and final_rec.receipt_id == original_receipt
             and len(helpdesk.posted_notes) == 1
-            and reconcile_summary["resolved_done"] == 1
+            and r_worker.metrics.reconciliations_by_outcome["done"] == 1
         )
         return {
             "action_id": action_id,

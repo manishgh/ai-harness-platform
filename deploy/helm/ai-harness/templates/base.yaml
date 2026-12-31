@@ -27,6 +27,8 @@ data:
   CACHE_CAPACITY: {{ .Values.limits.cacheCapacity | quote }}
   CACHE_TTL_SECONDS: {{ .Values.limits.cacheTtlSeconds | quote }}
   JWT_MAX_LIFETIME_SECONDS: {{ .Values.limits.jwtMaxLifetimeSeconds | quote }}
+  REVIEW_WINDOW_SECONDS: {{ .Values.limits.reviewWindowSeconds | default 900 | quote }}
+  DISPATCH_WINDOW_SECONDS: {{ .Values.limits.dispatchWindowSeconds | default 1800 | quote }}
   POSTGRES_HOST: {{ .Values.postgres.host | quote }}
   POSTGRES_PORT: {{ .Values.postgres.port | quote }}
   POSTGRES_DB: {{ .Values.postgres.db | quote }}
@@ -52,6 +54,9 @@ data:
   WORKER_METRICS_PORT: {{ .Values.worker.metricsPort | quote }}
   WORKER_POLL_INTERVAL_SECONDS: {{ .Values.worker.pollIntervalSeconds | quote }}
   WORKER_STALE_SENDING_SECONDS: {{ .Values.worker.staleSendingSeconds | quote }}
+  WORKER_CONCURRENCY: {{ .Values.worker.concurrency | default 6 | quote }}
+  CONNECTOR_MAX_WRITES_PER_SECOND: {{ .Values.worker.maxWritesPerSecond | default 0 | quote }}
+  WORKER_LISTEN_NOTIFICATIONS: {{ .Values.worker.listenNotifications | default true | quote }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

@@ -1,7 +1,12 @@
 package io.aiharness.sdk;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
 /**
- * Strongly typed immutable request and response records for the AI Harness Platform (Release 1).
+ * Strongly typed immutable request and response records for the AI Harness Platform (Release 1 &amp; 2).
  */
 public final class HarnessModels {
 
@@ -125,6 +130,129 @@ public final class HarnessModels {
             String policyVersion,
             String effectFingerprint,
             String reviewedAt) {
+    }
+
+    /**
+     * Sanitized Reviewer Inbox entry returned by {@code GET /v1/actions} (never includes note text).
+     */
+    public record ActionSummaryItem(
+            String actionId,
+            String idempotencyKey,
+            ActionStatus status,
+            String actionType,
+            String targetId,
+            String ticketRevision,
+            String actor,
+            String reviewer,
+            String policyVersion,
+            String effectFingerprint,
+            String receiptId,
+            String reason,
+            int reconcileAttempts,
+            String manualResolver1,
+            String manualResolver2,
+            String expiresAt,
+            String dispatchExpiresAt,
+            String createdAt,
+            String updatedAt) {
+    }
+
+    /**
+     * Query options for {@code GET /v1/actions}.
+     */
+    public record ListActionsOptions(
+            ActionStatus status,
+            Integer limit,
+            String cursor) {
+    }
+
+    /**
+     * Paginated response payload returned by {@code GET /v1/actions}.
+     */
+    public record ActionListResponse(
+            List<ActionSummaryItem> items,
+            String nextCursor) {
+
+        public ActionListResponse {
+            items = items == null ? List.of() : List.copyOf(items);
+        }
+    }
+
+    /**
+     * Dual-control case resolution request for {@code POST /v1/actions/{action_id}/resolve}.
+     */
+    public record ActionResolveRequest(
+            ManualResolutionOutcome outcome,
+            String effectFingerprint,
+            String receiptId,
+            String resolutionNote) {
+
+        public ActionResolveRequest(
+                ManualResolutionOutcome outcome,
+                String effectFingerprint,
+                String resolutionNote) {
+            this(outcome, effectFingerprint, null, resolutionNote);
+        }
+    }
+
+    /**
+     * Response payload returned by {@code POST /v1/actions/{action_id}/resolve}.
+     */
+    public record ActionResolveResponse(
+            String actionId,
+            ActionStatus status,
+            String manualResolver1,
+            String manualResolver2,
+            String receiptId,
+            String resolutionNote,
+            boolean awaitingSecondOperator,
+            String updatedAt) {
+    }
+
+    /**
+     * Sanitized append-only audit event returned by {@code GET /v1/audit-events}.
+     */
+    public record AuditEventItem(
+            long eventId,
+            String eventUuid,
+            String occurredAt,
+            String tenant,
+            String actorRole,
+            String eventType,
+            String runId,
+            String actionId,
+            String subject,
+            String policyVersion,
+            String effectFingerprint,
+            String outcome,
+            Map<String, Object> metadata) {
+
+        public AuditEventItem {
+            metadata = metadata == null
+                    ? Map.of()
+                    : Collections.unmodifiableMap(new LinkedHashMap<>(metadata));
+        }
+    }
+
+    /**
+     * Query options for {@code GET /v1/audit-events}.
+     */
+    public record ListAuditEventsOptions(
+            Long sinceEventId,
+            Integer limit,
+            String actionId) {
+    }
+
+    /**
+     * Paginated response payload returned by {@code GET /v1/audit-events}.
+     */
+    public record AuditEventListResponse(
+            List<AuditEventItem> items,
+            Long nextSinceEventId) {
+
+        public AuditEventListResponse {
+            items = items == null ? List.of() : List.copyOf(items);
+        }
     }
 
     /**

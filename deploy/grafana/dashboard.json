@@ -9,10 +9,10 @@
       "pluginName": "Prometheus"
     }
   ],
-  "title": "AI Harness Platform (Release 1) — SLO, Queue & Action Integrity",
+  "title": "AI Harness Platform (Release 2) — SLO, Queue, Custody & Action Integrity",
   "uid": "ai-harness-release-1",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "15s",
   "tags": ["ai-harness", "slo", "platform", "security"],
   "time": { "from": "now-1h", "to": "now" },
@@ -169,6 +169,50 @@
         {
           "expr": "sum(rate(harness_inference_provider_calls_avoided_total[5m]))",
           "legendFormat": "Provider Calls Avoided /s"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "stat",
+      "title": "Manual Escalated Cases (Dual-Control Required)",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 22 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "max(harness_actions_manual)", "legendFormat": "Manual Cases" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "stat",
+      "title": "Worker In-Flight Dispatches (Bounded Concurrency)",
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 22 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "sum(harness_worker_inflight)", "legendFormat": "In-Flight" }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Unauthorized Write / Tampered Signature Attempts",
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 22 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "sum(increase(harness_unauthorized_write_attempts_total[5m]))",
+          "legendFormat": "Unauthorized Attempts (5m)"
         }
       ]
     }

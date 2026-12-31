@@ -36,6 +36,8 @@ public static class ActionStatus
     public const string Done = "done";
     public const string Blocked = "blocked";
     public const string Unknown = "unknown";
+    public const string Manual = "manual";
+    public const string ResolvedNotApplied = "resolved_not_applied";
 
     public static IReadOnlyList<string> All { get; } =
     [
@@ -47,6 +49,8 @@ public static class ActionStatus
         Done,
         Blocked,
         Unknown,
+        Manual,
+        ResolvedNotApplied,
     ];
 
     public static bool IsValid([NotNullWhen(true)] string? status) =>
@@ -57,7 +61,9 @@ public static class ActionStatus
             or Sending
             or Done
             or Blocked
-            or Unknown;
+            or Unknown
+            or Manual
+            or ResolvedNotApplied;
 }
 
 /// <summary>
@@ -72,6 +78,20 @@ public static class ReviewDecision
 
     public static bool IsValid([NotNullWhen(true)] string? decision) =>
         decision is Approve or Reject;
+}
+
+/// <summary>
+/// Dual-control outcomes for <c>POST /v1/actions/{action_id}/resolve</c>.
+/// </summary>
+public static class ManualResolutionOutcome
+{
+    public const string ConfirmedApplied = "confirmed_applied";
+    public const string ConfirmedNotApplied = "confirmed_not_applied";
+
+    public static IReadOnlyList<string> All { get; } = [ConfirmedApplied, ConfirmedNotApplied];
+
+    public static bool IsValid([NotNullWhen(true)] string? outcome) =>
+        outcome is ConfirmedApplied or ConfirmedNotApplied;
 }
 
 /// <summary>
@@ -183,6 +203,100 @@ public sealed record ActionReviewResponse(
     string PolicyVersion,
     string EffectFingerprint,
     string ReviewedAt);
+
+/// <summary>
+/// Sanitized Reviewer Inbox entry returned by <c>GET /v1/actions</c> (never includes note text).
+/// </summary>
+public sealed record ActionSummaryItem(
+    string ActionId,
+    string IdempotencyKey,
+    string Status,
+    string ActionType,
+    string TargetId,
+    string TicketRevision,
+    string Actor,
+    string? Reviewer,
+    string PolicyVersion,
+    string EffectFingerprint,
+    string? ReceiptId,
+    string? Reason,
+    int ReconcileAttempts,
+    string? ManualResolver1,
+    string? ManualResolver2,
+    string ExpiresAt,
+    string? DispatchExpiresAt,
+    string CreatedAt,
+    string UpdatedAt);
+
+/// <summary>
+/// Query options for <c>GET /v1/actions</c>.
+/// </summary>
+public sealed record ListActionsOptions(
+    string? Status = null,
+    int? Limit = null,
+    string? Cursor = null);
+
+/// <summary>
+/// Paginated response payload returned by <c>GET /v1/actions</c>.
+/// </summary>
+public sealed record ActionListResponse(
+    IReadOnlyList<ActionSummaryItem> Items,
+    string? NextCursor);
+
+/// <summary>
+/// Dual-control case resolution request for <c>POST /v1/actions/{action_id}/resolve</c>.
+/// </summary>
+public sealed record ActionResolveRequest(
+    string Outcome,
+    string EffectFingerprint,
+    string ResolutionNote,
+    string? ReceiptId = null);
+
+/// <summary>
+/// Response payload returned by <c>POST /v1/actions/{action_id}/resolve</c>.
+/// </summary>
+public sealed record ActionResolveResponse(
+    string ActionId,
+    string Status,
+    string ManualResolver1,
+    string? ManualResolver2,
+    string? ReceiptId,
+    string? ResolutionNote,
+    bool AwaitingSecondOperator,
+    string UpdatedAt);
+
+/// <summary>
+/// Sanitized append-only audit event returned by <c>GET /v1/audit-events</c>.
+/// </summary>
+public sealed record AuditEventItem(
+    long EventId,
+    string EventUuid,
+    string OccurredAt,
+    string Tenant,
+    string ActorRole,
+    string EventType,
+    string? RunId,
+    string? ActionId,
+    string? Subject,
+    string? PolicyVersion,
+    string? EffectFingerprint,
+    string Outcome,
+    IReadOnlyDictionary<string, object?> Metadata);
+
+/// <summary>
+/// Query options for <c>GET /v1/audit-events</c>.
+/// </summary>
+public sealed record ListAuditEventsOptions(
+    long? SinceEventId = null,
+    int? Limit = null,
+    string? ActionId = null);
+
+/// <summary>
+/// Paginated response payload returned by <c>GET /v1/audit-events</c>.
+/// </summary>
+public sealed record AuditEventListResponse(
+    IReadOnlyList<AuditEventItem> Items,
+    long? NextSinceEventId);
 
 /// <summary>
 /// Response payload returned by <c>GET /healthz</c>.

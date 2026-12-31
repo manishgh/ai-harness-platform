@@ -113,6 +113,11 @@ def _load_api_config(config_path: Path | None) -> APIConfig:
         cache_ttl_seconds=int(os.environ.get("CACHE_TTL_SECONDS", "30")),
         max_output_bytes=int(os.environ.get("MAX_OUTPUT_BYTES", "65536")),
         review_window_seconds=int(os.environ.get("REVIEW_WINDOW_SECONDS", "900")),
+        dispatch_window_seconds=int(os.environ.get("DISPATCH_WINDOW_SECONDS", "1800")),
+        approval_signing_key_id=os.environ.get("APPROVAL_SIGNING_KEY_ID", "").strip() or None,
+        approval_signing_key_b64=os.environ.get("APPROVAL_SIGNING_KEY_B64", "").strip() or None,
+        mcp_enabled=os.environ.get("MCP_ENABLED", "true").lower() == "true",
+        public_base_url=os.environ.get("PUBLIC_BASE_URL", "").strip() or None,
         request_timeout_seconds=float(os.environ.get("API_REQUEST_TIMEOUT_SECONDS", "10.0")),
         metrics_host=os.environ.get("API_METRICS_HOST", "127.0.0.1"),
         metrics_port=int(os.environ.get("API_METRICS_PORT", "9109")),
@@ -147,6 +152,11 @@ def _load_worker_config(config_path: Path | None) -> WorkerConfig:
         daily_write_limit=int(os.environ.get("DAILY_WRITE_LIMIT", "0")),
         poll_interval_seconds=float(os.environ.get("WORKER_POLL_INTERVAL_SECONDS", "0.5")),
         stale_sending_seconds=int(os.environ.get("WORKER_STALE_SENDING_SECONDS", "90")),
+        approval_verify_keys=_load_optional_json_dict("APPROVAL_VERIFY_KEYS_JSON"),
+        require_approval_signature=os.environ.get("REQUIRE_APPROVAL_SIGNATURE", "false").lower() == "true",
+        worker_concurrency=int(os.environ.get("WORKER_CONCURRENCY", "6")),
+        connector_max_writes_per_second=float(os.environ.get("CONNECTOR_MAX_WRITES_PER_SECOND", "0")),
+        listen_notifications=os.environ.get("WORKER_LISTEN_NOTIFICATIONS", "true").lower() == "true",
         metrics_host=os.environ.get("WORKER_METRICS_HOST", "127.0.0.1"),
         metrics_port=int(os.environ.get("WORKER_METRICS_PORT", "9108")),
         request_timeout_seconds=float(os.environ.get("WORKER_REQUEST_TIMEOUT_SECONDS", "15.0")),
@@ -273,8 +283,21 @@ def _cmd_api(args: argparse.Namespace) -> int:
 def _cmd_worker(args: argparse.Namespace) -> int:
     cfg = _load_worker_config(args.config)
     ledger = Ledger(cfg.db)
+    metrics_dsn = os.environ.get("HARNESS_METRICS_DATABASE_DSN", "").strip()
+    metrics_ledger: Ledger | None = None
+    if metrics_dsn:
+        metrics_ledger = Ledger(
+            DatabaseConfig(
+                dsn=metrics_dsn,
+                role="metrics",
+                connect_timeout_seconds=cfg.db.connect_timeout_seconds,
+                statement_timeout_ms=cfg.db.statement_timeout_ms,
+                require_tls=cfg.db.require_tls,
+                allow_sqlite=cfg.db.allow_sqlite,
+            )
+        )
     connector = ConnectorClient.from_config(cfg)
-    worker = ActionWorker(cfg, ledger, connector)
+    worker = ActionWorker(cfg, ledger, connector, metrics_ledger=metrics_ledger)
     metrics_server = MetricsServer(worker, host=cfg.metrics_host, port=cfg.metrics_port)
     stop_event = threading.Event()
 
@@ -291,6 +314,8 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     finally:
         metrics_server.stop()
         connector.close()
+        if metrics_ledger is not None:
+            metrics_ledger.close()
         ledger.close()
     return 0
 
@@ -382,6 +407,38 @@ def _cmd_verify_worm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_runtime_control(args: argparse.Namespace) -> int:
+    dsn = args.dsn or _require_env("HARNESS_DATABASE_DSN")
+    db_cfg = DatabaseConfig(
+        dsn=dsn,
+        role="migration",
+        require_tls=not args.no_tls,
+        allow_sqlite=args.no_tls or os.environ.get("HARNESS_ALLOW_SQLITE", "false").lower() == "true",
+    )
+    ledger = Ledger(db_cfg)
+    try:
+        ctrl = ledger.set_runtime_controls(
+            intake_enabled=args.intake_enabled,
+            dispatch_enabled=args.dispatch_enabled,
+            reason=args.reason,
+            updated_by=args.operator,
+        )
+    finally:
+        ledger.close()
+    print(
+        json.dumps(
+            {
+                "intake_enabled": ctrl.intake_enabled,
+                "dispatch_enabled": ctrl.dispatch_enabled,
+                "reason": ctrl.reason,
+                "updated_by": ctrl.updated_by,
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="harness",
@@ -447,6 +504,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_worm = sub.add_parser("verify-worm", help="Verify SHA-256 integrity of a WORM audit archive directory")
     p_worm.add_argument("--dir", type=Path, required=True)
     p_worm.set_defaults(func=_cmd_verify_worm)
+
+    for cmd_name, help_text, intake_val, dispatch_val in (
+        ("pause-intake", "Pause new action proposals (HTTP 429) without affecting queued actions", False, None),
+        ("resume-intake", "Resume accepting new action proposals", True, None),
+        ("pause-dispatch", "Pause worker claims without blocking queued actions", None, False),
+        ("resume-dispatch", "Resume worker action claiming and dispatch", None, True),
+    ):
+        p_ctl = sub.add_parser(cmd_name, help=help_text)
+        p_ctl.add_argument("--dsn", type=str, default=None)
+        p_ctl.add_argument("--reason", type=str, default=cmd_name)
+        p_ctl.add_argument("--operator", type=str, default="operator")
+        p_ctl.add_argument("--no-tls", action="store_true")
+        p_ctl.set_defaults(
+            func=_cmd_runtime_control,
+            intake_enabled=intake_val,
+            dispatch_enabled=dispatch_val,
+        )
 
     return parser
 

@@ -1353,3 +1353,181 @@ def test_timeout_enforced_with_zero_automatic_retries(certs: CertBundle) -> None
         assert exc_info.value.retryable is True
         # Zero retries: server received strictly 1 request
         assert server.request_count == 1
+
+
+# ---------------------------------------------------------------------------
+# 9. Release 2: Reviewer Inbox, Dual-Control Resolution & Audit Events
+# ---------------------------------------------------------------------------
+
+
+def test_release2_list_actions_resolve_manual_and_list_audit_events(
+    certs: CertBundle,
+) -> None:
+    from ai_harness_sdk import (
+        ActionListResponse,
+        ActionResolveRequest,
+        ActionResolveResponse,
+        AuditEventListResponse,
+        ManualResolutionOutcome,
+    )
+
+    no_store = {"Cache-Control": "no-store"}
+    secret_res_note = "CONFIDENTIAL_OPS_EVIDENCE_TICKET_9941"
+    leaked_mode = False
+
+    def _router(req: RecordedRequest) -> MockResponseSpec:
+        if req.method == "GET" and req.path.startswith("/v1/actions?"):
+            item: dict[str, Any] = {
+                "action_id": "act_manual_1",
+                "idempotency_key": "idem_m1",
+                "status": "manual",
+                "action_type": "helpdesk.internal_note.v1",
+                "target_id": "ticket_77",
+                "ticket_revision": "rev_9",
+                "actor": "agent-svc",
+                "reviewer": "rev-1",
+                "policy_version": "pv_2",
+                "effect_fingerprint": "sha256:abcdef",
+                "receipt_id": None,
+                "reason": "reconciliation_inconclusive_escalated_to_manual",
+                "reconcile_attempts": 4,
+                "manual_resolver_1": "op-1",
+                "manual_resolver_2": None,
+                "expires_at": "2026-12-31T01:15:00Z",
+                "dispatch_expires_at": "2026-12-31T01:30:00Z",
+                "created_at": "2026-12-31T01:00:00Z",
+                "updated_at": "2026-12-31T01:05:00Z",
+            }
+            if leaked_mode:
+                item["note"] = "LEAKED_PLAINTEXT_NOTE"
+            return MockResponseSpec(
+                status=200,
+                headers=no_store,
+                body=json.dumps({"items": [item], "next_cursor": "cur_next_1"}).encode("utf-8"),
+            )
+
+        if req.method == "POST" and req.path == "/v1/actions/act_manual_1/resolve":
+            body = json.loads(req.body.decode("utf-8"))
+            if body["outcome"] == "confirmed_not_applied":
+                return MockResponseSpec(
+                    status=200,
+                    headers=no_store,
+                    body=json.dumps(
+                        {
+                            "action_id": "act_manual_1",
+                            "status": "resolved_not_applied",
+                            "manual_resolver_1": "op-1",
+                            "manual_resolver_2": "op-2",
+                            "receipt_id": None,
+                            "resolution_note": body["resolution_note"],
+                            "awaiting_second_operator": False,
+                            "updated_at": "2026-12-31T01:10:00Z",
+                        }
+                    ).encode("utf-8"),
+                )
+            return MockResponseSpec(
+                status=403,
+                headers=no_store,
+                body=json.dumps(
+                    {
+                        "error": "dual_control_violation",
+                        "detail": f"Denied {secret_res_note} for {SAMPLE_JWT}",
+                    }
+                ).encode("utf-8"),
+            )
+
+        if req.method == "GET" and req.path.startswith("/v1/audit-events"):
+            return MockResponseSpec(
+                status=200,
+                headers=no_store,
+                body=json.dumps(
+                    {
+                        "items": [
+                            {
+                                "event_id": 42,
+                                "event_uuid": "evt_42",
+                                "occurred_at": "2026-12-31T01:10:00Z",
+                                "tenant": "tenant_a",
+                                "actor_role": "api",
+                                "event_type": "action.manual_resolved",
+                                "run_id": None,
+                                "action_id": "act_manual_1",
+                                "subject": "op-2",
+                                "policy_version": "pv_2",
+                                "effect_fingerprint": "sha256:abcdef",
+                                "outcome": "resolved_not_applied",
+                                "metadata": {"resolver_1": "op-1", "resolver_2": "op-2"},
+                            }
+                        ],
+                        "next_since_event_id": 42,
+                    }
+                ).encode("utf-8"),
+            )
+
+        return MockResponseSpec(status=404, headers=no_store)
+
+    with LocalTLSServer(certs, _router) as server:
+        client = HarnessClient(
+            ClientConfig(
+                base_url=server.base_url,
+                token_provider=lambda: SAMPLE_JWT,
+                ca_file=certs.ca_file,
+            )
+        )
+
+        # 1. Reviewer Inbox pagination & status filter
+        inbox = client.list_actions(status=ActionStatus.MANUAL, limit=25, cursor="cur_0")
+        assert isinstance(inbox, ActionListResponse)
+        assert len(inbox.items) == 1
+        assert inbox.items[0].status is ActionStatus.MANUAL
+        assert inbox.items[0].reconcile_attempts == 4
+        assert inbox.items[0].dispatch_expires_at == "2026-12-31T01:30:00Z"
+        assert inbox.next_cursor == "cur_next_1"
+
+        # Fail closed if server ever leaks 'note' into list view
+        leaked_mode = True
+        with pytest.raises(HarnessTransportError, match="Unknown field"):
+            client.list_actions(status="manual", limit=10)
+        leaked_mode = False
+
+        # Validation on bad limit
+        with pytest.raises(HarnessValidationError):
+            client.list_actions(limit=201)
+
+        # 2. Dual-control resolution
+        res = client.resolve_manual_action(
+            "act_manual_1",
+            ActionResolveRequest(
+                outcome=ManualResolutionOutcome.CONFIRMED_NOT_APPLIED,
+                effect_fingerprint="sha256:abcdef",
+                resolution_note=secret_res_note,
+            ),
+        )
+        assert isinstance(res, ActionResolveResponse)
+        assert res.status is ActionStatus.RESOLVED_NOT_APPLIED
+        assert res.awaiting_second_operator is False
+        assert res.manual_resolver_2 == "op-2"
+        assert secret_res_note not in repr(res)
+
+        # Resolution error scrubs resolution_note and JWT
+        with pytest.raises(HarnessAPIError) as exc_403:
+            client.resolve_manual_action(
+                "act_manual_1",
+                ActionResolveRequest(
+                    outcome=ManualResolutionOutcome.CONFIRMED_APPLIED,
+                    effect_fingerprint="sha256:abcdef",
+                    receipt_id="rcpt_1",
+                    resolution_note=secret_res_note,
+                ),
+            )
+        assert exc_403.value.status_code == 403
+        assert secret_res_note not in str(exc_403.value)
+        assert SAMPLE_JWT not in str(exc_403.value)
+
+        # 3. Paged audit events
+        audit_page = client.list_audit_events(since_event_id=10, limit=50, action_id="act_manual_1")
+        assert isinstance(audit_page, AuditEventListResponse)
+        assert len(audit_page.items) == 1
+        assert audit_page.items[0].event_id == 42
+        assert audit_page.items[0].metadata["resolver_2"] == "op-2"
+        assert audit_page.next_since_event_id == 42

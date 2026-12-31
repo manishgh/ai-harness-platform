@@ -33,6 +33,7 @@ internal static class Program
             ("8. Oversized Response Rejection (Content-Length & Stream)", TestOversizedResponseRejectionAsync),
             ("9. Typed API Errors & Zero Secret/Prompt Leakage", TestTypedApiErrorsAndZeroSecretLeakageAsync),
             ("10. Timeout & Cancellation with Zero Retries", TestTimeoutAndCancellationWithZeroRetriesAsync),
+            ("11. Release 2: Inbox, Dual-Control Resolution & Audit Events", TestRelease2EndpointsAsync),
         };
 
         int passed = 0;
@@ -1098,6 +1099,159 @@ internal static class Program
             AssertTrue(preEx.Retryable, "Pre-canceled transport exception must report Retryable == true.");
             AssertEqual(2, slowServer.HttpRequestCount);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. Release 2: Reviewer Inbox, Dual-Control Resolution & Audit Events
+    // -------------------------------------------------------------------------
+    private static async Task TestRelease2EndpointsAsync(EphemeralPki pki)
+    {
+        const string secretResNote = "CONFIDENTIAL_DOTNET_RESOLUTION_NOTE_5512";
+        string secretToken = SampleJwt("op-2");
+        bool leakNote = false;
+
+        await using var server = new LoopbackTlsServer(
+            pki.ServerCert,
+            requireClientCert: false,
+            trustedClientCa: null,
+            handler: (req, _) =>
+            {
+                if (req.Method == "GET" && req.Path.StartsWith("/v1/actions", StringComparison.Ordinal))
+                {
+                    string extra = leakNote ? ",\"note\":\"LEAKED\"" : string.Empty;
+                    string json = $$"""
+                    {
+                      "items": [
+                        {
+                          "action_id": "act_dn_m1",
+                          "idempotency_key": "idem_dn_1",
+                          "status": "manual",
+                          "action_type": "helpdesk.internal_note.v1",
+                          "target_id": "ticket_dn_1",
+                          "ticket_revision": "rev_2",
+                          "actor": "agent-dn",
+                          "reviewer": "rev-dn",
+                          "policy_version": "pv_2",
+                          "effect_fingerprint": "fp_dn_1",
+                          "receipt_id": null,
+                          "reason": "reconciliation_inconclusive_escalated_to_manual",
+                          "reconcile_attempts": 4,
+                          "manual_resolver_1": "op-1",
+                          "manual_resolver_2": null,
+                          "expires_at": "2026-12-31T01:15:00Z",
+                          "dispatch_expires_at": "2026-12-31T01:30:00Z",
+                          "created_at": "2026-12-31T01:00:00Z",
+                          "updated_at": "2026-12-31T01:05:00Z"{{extra}}
+                        }
+                      ],
+                      "next_cursor": "cur_dn_2"
+                    }
+                    """;
+                    return Task.FromResult(TestHttpResponse.Json(200, json));
+                }
+
+                if (req.Method == "POST" && req.Path == "/v1/actions/act_dn_m1/resolve")
+                {
+                    string bodyText = Encoding.UTF8.GetString(req.Body);
+                    if (bodyText.Contains("confirmed_not_applied", StringComparison.Ordinal))
+                    {
+                        string json = $$"""
+                        {
+                          "action_id": "act_dn_m1",
+                          "status": "resolved_not_applied",
+                          "manual_resolver_1": "op-1",
+                          "manual_resolver_2": "op-2",
+                          "receipt_id": null,
+                          "resolution_note": "{{secretResNote}}",
+                          "awaiting_second_operator": false,
+                          "updated_at": "2026-12-31T01:10:00Z"
+                        }
+                        """;
+                        return Task.FromResult(TestHttpResponse.Json(200, json));
+                    }
+                    return Task.FromResult(TestHttpResponse.Json(
+                        403,
+                        $$"""{"error":"dual_control_violation","detail":"Rejected {{secretResNote}} with {{secretToken}}"}"""));
+                }
+
+                if (req.Method == "GET" && req.Path.StartsWith("/v1/audit-events", StringComparison.Ordinal))
+                {
+                    const string json = """
+                    {
+                      "items": [
+                        {
+                          "event_id": 88,
+                          "event_uuid": "evt_dn_88",
+                          "occurred_at": "2026-12-31T01:10:00Z",
+                          "tenant": "tenant_a",
+                          "actor_role": "api",
+                          "event_type": "action.manual_resolved",
+                          "run_id": null,
+                          "action_id": "act_dn_m1",
+                          "subject": "op-2",
+                          "policy_version": "pv_2",
+                          "effect_fingerprint": "fp_dn_1",
+                          "outcome": "resolved_not_applied",
+                          "metadata": { "resolver_2": "op-2" }
+                        }
+                      ],
+                      "next_since_event_id": 88
+                    }
+                    """;
+                    return Task.FromResult(TestHttpResponse.Json(200, json));
+                }
+
+                return Task.FromResult(TestHttpResponse.Json(404, """{"error":"not_found","detail":"Not found"}"""));
+            });
+
+        using var client = new HarnessClient(new HarnessClientOptions
+        {
+            BaseUrl = server.BaseUrl,
+            CaPem = pki.ServerCaPem,
+            GetToken = _ => ValueTask.FromResult(secretToken),
+        });
+
+        // 1. Paginated Reviewer Inbox
+        ActionListResponse inbox = await client.ListActionsAsync(
+            new ListActionsOptions(Status: ActionStatus.Manual, Limit: 25, Cursor: "cur_1"));
+        AssertEqual(1, inbox.Items.Count);
+        AssertEqual(ActionStatus.Manual, inbox.Items[0].Status);
+        AssertEqual(4, inbox.Items[0].ReconcileAttempts);
+        AssertEqual("cur_dn_2", inbox.NextCursor);
+
+        // Fail-closed rejection if server leaks note into list view
+        leakNote = true;
+        await AssertThrowsAsync<HarnessTransportException>(() => client.ListActionsAsync());
+        leakNote = false;
+
+        // 2. Dual-control resolution
+        ActionResolveResponse resolved = await client.ResolveManualActionAsync(
+            "act_dn_m1",
+            new ActionResolveRequest(
+                Outcome: ManualResolutionOutcome.ConfirmedNotApplied,
+                EffectFingerprint: "fp_dn_1",
+                ResolutionNote: secretResNote));
+        AssertEqual(ActionStatus.ResolvedNotApplied, resolved.Status);
+        AssertFalse(resolved.AwaitingSecondOperator, "Second operator finalized resolution.");
+
+        // 403 error scrubs resolution_note and Bearer token
+        HarnessApiException err403 = await AssertThrowsAsync<HarnessApiException>(() =>
+            client.ResolveManualActionAsync(
+                "act_dn_m1",
+                new ActionResolveRequest(
+                    Outcome: ManualResolutionOutcome.ConfirmedApplied,
+                    EffectFingerprint: "fp_dn_1",
+                    ResolutionNote: secretResNote,
+                    ReceiptId: "rcpt_1")));
+        AssertEqual(403, err403.StatusCode);
+        AssertNoSecretsLeaked(err403, [secretResNote, secretToken]);
+
+        // 3. Paged audit events
+        AuditEventListResponse auditPage = await client.ListAuditEventsAsync(
+            new ListAuditEventsOptions(SinceEventId: 10, Limit: 50, ActionId: "act_dn_m1"));
+        AssertEqual(1, auditPage.Items.Count);
+        AssertEqual(88L, auditPage.Items[0].EventId);
+        AssertEqual(88L, auditPage.NextSinceEventId);
     }
 
     // -------------------------------------------------------------------------

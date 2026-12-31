@@ -177,6 +177,7 @@ def export_audit_batch(
     batch = ledger.list_audit_events(
         since_event_id=int(since_event_id),
         limit=max(1, int(limit)),
+        committed_only=True,
     )
     if not batch:
         return None

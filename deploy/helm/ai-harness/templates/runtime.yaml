@@ -266,3 +266,40 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/component: worker
+{{- if .Values.worker.hpa.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: harness-worker
+  namespace: {{ .Release.Namespace }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: harness-worker
+  minReplicas: {{ .Values.worker.hpa.minReplicas }}
+  maxReplicas: {{ .Values.worker.hpa.maxReplicas }}
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: harness_worker_inflight
+        target:
+          type: AverageValue
+          averageValue: {{ .Values.worker.hpa.targetInflightAverageValue | quote }}
+    - type: Object
+      object:
+        describedObject:
+          apiVersion: v1
+          kind: Service
+          name: harness-worker-metrics
+        metric:
+          name: harness_queue_oldest_ready_age_seconds
+        target:
+          type: Value
+          value: {{ .Values.worker.hpa.targetDispatchableAgeSeconds | quote }}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+{{- end }}

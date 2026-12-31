@@ -1172,3 +1172,100 @@ func TestRequestValidationTokenProviderAndReadiness503(t *testing.T) {
 		t.Fatalf("expected *ValidationError for NaN JSON serialization, got %v", err)
 	}
 }
+
+func TestRelease2ListActionsResolveManualAndAuditEvents(t *testing.T) {
+	t.Parallel()
+
+	const secretResNote = "CONFIDENTIAL_GO_RESOLUTION_NOTE_4412"
+	leakNote := false
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/actions":
+			if leakNote {
+				_, _ = w.Write([]byte(`{"items":[{"action_id":"act_m1","idempotency_key":"i1","status":"manual","action_type":"helpdesk.internal_note.v1","target_id":"t1","ticket_revision":"r1","actor":"a1","policy_version":"p1","effect_fingerprint":"fp1","note":"LEAKED","expires_at":"2026-12-31T01:15:00Z","created_at":"2026-12-31T01:00:00Z","updated_at":"2026-12-31T01:00:00Z"}],"next_cursor":null}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"items":[{"action_id":"act_m1","idempotency_key":"i1","status":"manual","action_type":"helpdesk.internal_note.v1","target_id":"t1","ticket_revision":"r1","actor":"a1","reviewer":"rev1","policy_version":"p1","effect_fingerprint":"fp1","receipt_id":null,"reason":"escalated","reconcile_attempts":4,"manual_resolver_1":"op-1","manual_resolver_2":null,"expires_at":"2026-12-31T01:15:00Z","dispatch_expires_at":"2026-12-31T01:30:00Z","created_at":"2026-12-31T01:00:00Z","updated_at":"2026-12-31T01:05:00Z"}],"next_cursor":"cur_next"}`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/actions/act_m1/resolve":
+			var req ActionResolveRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Outcome == OutcomeConfirmedNotApplied {
+				_, _ = w.Write([]byte(`{"action_id":"act_m1","status":"resolved_not_applied","manual_resolver_1":"op-1","manual_resolver_2":"op-2","receipt_id":null,"resolution_note":"` + req.ResolutionNote + `","awaiting_second_operator":false,"updated_at":"2026-12-31T01:10:00Z"}`))
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"dual_control_violation","detail":"Denied ` + secretResNote + ` with ` + testSecretToken + `"}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/audit-events":
+			_, _ = w.Write([]byte(`{"items":[{"event_id":77,"event_uuid":"evt-77","occurred_at":"2026-12-31T01:10:00Z","tenant":"t1","actor_role":"api","event_type":"action.manual_resolved","action_id":"act_m1","subject":"op-2","policy_version":"p1","effect_fingerprint":"fp1","outcome":"resolved_not_applied","metadata":{"resolver_2":"op-2"}}],"next_since_event_id":77}`))
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not_found","detail":"Not found"}`))
+		}
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv, nil)
+	ctx := context.Background()
+
+	// 1. Paginated Reviewer Inbox
+	inbox, err := client.ListActions(ctx, &ListActionsOptions{Status: StatusManual, Limit: 25, Cursor: "cur_0"})
+	if err != nil {
+		t.Fatalf("ListActions failed: %v", err)
+	}
+	if len(inbox.Items) != 1 || inbox.Items[0].Status != StatusManual || inbox.Items[0].ReconcileAttempts != 4 {
+		t.Fatalf("unexpected ActionListResponse: %+v", inbox)
+	}
+	if inbox.NextCursor == nil || *inbox.NextCursor != "cur_next" {
+		t.Fatalf("expected next_cursor=cur_next, got %+v", inbox.NextCursor)
+	}
+
+	// Reject unknown 'note' field in inbox response
+	leakNote = true
+	if _, err := client.ListActions(ctx, nil); err == nil {
+		t.Fatal("expected ListActions to reject leaked 'note' field")
+	}
+	leakNote = false
+
+	// 2. Dual-control resolution
+	resolved, err := client.ResolveManualAction(ctx, "act_m1", ActionResolveRequest{
+		Outcome:           OutcomeConfirmedNotApplied,
+		EffectFingerprint: "fp1",
+		ResolutionNote:    secretResNote,
+	})
+	if err != nil {
+		t.Fatalf("ResolveManualAction failed: %v", err)
+	}
+	if resolved.Status != StatusResolvedNotApplied || resolved.AwaitingSecondOperator {
+		t.Fatalf("unexpected ActionResolveResponse: %+v", resolved)
+	}
+
+	// 403 error scrubs resolution_note and Bearer token
+	_, err = client.ResolveManualAction(ctx, "act_m1", ActionResolveRequest{
+		Outcome:           OutcomeConfirmedApplied,
+		EffectFingerprint: "fp1",
+		ResolutionNote:    secretResNote,
+	})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 *APIError, got %v", err)
+	}
+	if strings.Contains(apiErr.Error(), secretResNote) || strings.Contains(apiErr.Error(), testSecretToken) {
+		t.Fatalf("APIError leaked sensitive values: %s", apiErr.Error())
+	}
+
+	// 3. Paged audit events
+	auditPage, err := client.ListAuditEvents(ctx, &ListAuditEventsOptions{SinceEventID: 10, Limit: 50, ActionID: "act_m1"})
+	if err != nil {
+		t.Fatalf("ListAuditEvents failed: %v", err)
+	}
+	if len(auditPage.Items) != 1 || auditPage.Items[0].EventID != 77 || auditPage.NextSinceEventID == nil || *auditPage.NextSinceEventID != 77 {
+		t.Fatalf("unexpected AuditEventListResponse: %+v", auditPage)
+	}
+}

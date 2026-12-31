@@ -1,4 +1,5 @@
-"""Envelope encryption for helpdesk internal notes and canonical effect fingerprinting.
+"""Envelope encryption for helpdesk internal notes, canonical effect fingerprinting,
+and Ed25519 (pluggable KMS) cryptographic signing of review approval envelopes.
 
 Uses AES-256-GCM with 96-bit random nonces, explicit key-ID versioning, and
 mandatory Associated Authenticated Data (AAD) binding so ciphertexts cannot be
@@ -12,20 +13,28 @@ from collections.abc import Mapping
 import hashlib
 import hmac
 import os
+from typing import Protocol
 
-from cryptography.exceptions import InvalidTag
+from cryptography.exceptions import InvalidSignature, InvalidTag
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from harness.strict_json import StrictJSONError, canonical_json
 
 AES256_KEY_BYTES: int = 32
+ED25519_KEY_BYTES: int = 32
 GCM_NONCE_BYTES: int = 12
 GCM_TAG_BYTES: int = 16
 CIPHERTEXT_VERSION: str = "v1"
+APPROVAL_ENVELOPE_VERSION: str = "approval:v1"
 
 
 class CryptoError(ValueError):
-    """Raised when key validation, encryption, decryption, or fingerprinting fails."""
+    """Raised when key validation, encryption, decryption, signing, or fingerprinting fails."""
 
 
 def _validate_key_id(key_id: str) -> str:
@@ -36,17 +45,16 @@ def _validate_key_id(key_id: str) -> str:
     return key_id
 
 
-def _decode_aes256_key(key_b64: str, name: str = "key_b64") -> bytes:
+def _decode_fixed_key(key_b64: str, expected_bytes: int, name: str) -> bytes:
     if not isinstance(key_b64, str) or not key_b64.strip():
         raise CryptoError(f"{name} must be a non-empty base64 string")
     try:
         key_bytes = base64.b64decode(key_b64, validate=True)
     except (ValueError, TypeError) as exc:
         raise CryptoError(f"{name} is not valid base64") from exc
-    if len(key_bytes) != AES256_KEY_BYTES:
+    if len(key_bytes) != expected_bytes:
         raise CryptoError(
-            f"Encryption key ({name}) must decode to {AES256_KEY_BYTES} bytes for AES-256-GCM "
-            f"(got {len(key_bytes)} bytes)"
+            f"Key ({name}) must decode to {expected_bytes} bytes (got {len(key_bytes)} bytes)"
         )
     return key_bytes
 
@@ -61,7 +69,7 @@ class NoteCipher:
         previous_keys: Mapping[str, str] | None = None,
     ) -> None:
         self._key_id = _validate_key_id(key_id)
-        active_key_bytes = _decode_aes256_key(key_b64, "key_b64")
+        active_key_bytes = _decode_fixed_key(key_b64, AES256_KEY_BYTES, "key_b64")
         self._aesgcm = AESGCM(active_key_bytes)
 
         keyring: dict[str, AESGCM] = {self._key_id: self._aesgcm}
@@ -70,8 +78,9 @@ class NoteCipher:
                 raise CryptoError("previous_keys must be a mapping of key_id -> key_b64")
             for prev_id, prev_b64 in previous_keys.items():
                 validated_prev_id = _validate_key_id(prev_id)
-                prev_key_bytes = _decode_aes256_key(
+                prev_key_bytes = _decode_fixed_key(
                     prev_b64,
+                    AES256_KEY_BYTES,
                     f"previous_keys[{validated_prev_id!r}]",
                 )
                 if validated_prev_id == self._key_id:
@@ -207,19 +216,153 @@ def compute_effect_fingerprint(
     return f"sha256:{digest}"
 
 
+def build_approval_envelope_bytes(
+    *,
+    key_id: str,
+    action_id: str,
+    tenant: str,
+    actor_sub: str,
+    reviewer_sub: str,
+    reviewed_at_iso: str,
+    decision: str,
+    effect_fingerprint: str,
+    policy_version: str,
+    dispatch_expires_at_iso: str,
+) -> bytes:
+    """Build deterministic canonical UTF-8 payload for cryptographic approval attestation."""
+    fields = {
+        "action_id": action_id,
+        "actor_sub": actor_sub,
+        "decision": decision,
+        "dispatch_expires_at": dispatch_expires_at_iso,
+        "effect_fingerprint": effect_fingerprint,
+        "key_id": _validate_key_id(key_id),
+        "policy_version": policy_version,
+        "reviewed_at": reviewed_at_iso,
+        "reviewer_sub": reviewer_sub,
+        "tenant": tenant,
+        "version": APPROVAL_ENVELOPE_VERSION,
+    }
+    for fname, fval in fields.items():
+        if not isinstance(fval, str) or not fval.strip():
+            raise CryptoError(f"Approval envelope field '{fname}' must be a non-empty string")
+    return canonical_json(fields).encode("utf-8")
+
+
+class ApprovalSigner(Protocol):
+    """Pluggable approval-envelope signing contract (Ed25519 or enterprise KMS/HSM)."""
+
+    @property
+    def key_id(self) -> str: ...
+
+    def sign_approval(self, envelope_bytes: bytes) -> str: ...
+
+
+class ApprovalVerifier(Protocol):
+    """Pluggable approval-envelope verification contract (worker verify-only public keys)."""
+
+    def verify_approval(self, *, key_id: str, signature_b64: str, envelope_bytes: bytes) -> bool: ...
+
+
+class Ed25519ApprovalSigner:
+    """Ed25519 private-key signer held exclusively by the API / Review role."""
+
+    def __init__(self, key_id: str, private_key_b64: str) -> None:
+        self._key_id = _validate_key_id(key_id)
+        raw = _decode_fixed_key(private_key_b64, ED25519_KEY_BYTES, "approval_signing_key_b64")
+        self._private_key = Ed25519PrivateKey.from_private_bytes(raw)
+
+    @property
+    def key_id(self) -> str:
+        return self._key_id
+
+    @property
+    def public_key_b64(self) -> str:
+        pub_raw = self._private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        return base64.b64encode(pub_raw).decode("ascii")
+
+    def __repr__(self) -> str:
+        return f"Ed25519ApprovalSigner(key_id={self._key_id!r})"
+
+    def sign_approval(self, envelope_bytes: bytes) -> str:
+        if not isinstance(envelope_bytes, bytes) or not envelope_bytes:
+            raise CryptoError("envelope_bytes must be non-empty bytes")
+        sig = self._private_key.sign(envelope_bytes)
+        return base64.b64encode(sig).decode("ascii")
+
+
+class Ed25519ApprovalVerifier:
+    """Ed25519 verify-only public-key verifier held exclusively by the Worker role."""
+
+    def __init__(self, verify_keys: Mapping[str, str]) -> None:
+        if not isinstance(verify_keys, Mapping) or not verify_keys:
+            raise CryptoError("approval_verify_keys must be a non-empty mapping of key_id -> public_key_b64")
+        loaded: dict[str, Ed25519PublicKey] = {}
+        for kid, pub_b64 in verify_keys.items():
+            valid_kid = _validate_key_id(kid)
+            pub_raw = _decode_fixed_key(pub_b64, ED25519_KEY_BYTES, f"approval_verify_keys[{valid_kid!r}]")
+            loaded[valid_kid] = Ed25519PublicKey.from_public_bytes(pub_raw)
+        self._keys: tuple[tuple[str, Ed25519PublicKey], ...] = tuple(loaded.items())
+
+    def verify_approval(self, *, key_id: str, signature_b64: str, envelope_bytes: bytes) -> bool:
+        if not key_id or not signature_b64 or not isinstance(envelope_bytes, bytes) or not envelope_bytes:
+            return False
+        matched_key: Ed25519PublicKey | None = None
+        for candidate_id, pub_key in self._keys:
+            if hmac.compare_digest(key_id, candidate_id):
+                matched_key = pub_key
+        if matched_key is None:
+            return False
+        try:
+            sig_bytes = base64.b64decode(signature_b64, validate=True)
+            matched_key.verify(sig_bytes, envelope_bytes)
+            return True
+        except (ValueError, TypeError, InvalidSignature):
+            return False
+
+
 def generate_encryption_key_b64() -> str:
     """Generate a cryptographically random 32-byte AES-256 key encoded as standard base64."""
     return base64.b64encode(os.urandom(AES256_KEY_BYTES)).decode("ascii")
 
 
+def generate_ed25519_keypair_b64() -> tuple[str, str]:
+    """Generate a fresh Ed25519 keypair returning ``(private_key_b64, public_key_b64)``."""
+    priv = Ed25519PrivateKey.generate()
+    priv_raw = priv.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    pub_raw = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    return (
+        base64.b64encode(priv_raw).decode("ascii"),
+        base64.b64encode(pub_raw).decode("ascii"),
+    )
+
+
 __all__ = [
     "AES256_KEY_BYTES",
+    "APPROVAL_ENVELOPE_VERSION",
+    "ApprovalSigner",
+    "ApprovalVerifier",
     "CIPHERTEXT_VERSION",
     "CryptoError",
+    "ED25519_KEY_BYTES",
+    "Ed25519ApprovalSigner",
+    "Ed25519ApprovalVerifier",
     "GCM_NONCE_BYTES",
     "GCM_TAG_BYTES",
     "NoteCipher",
+    "build_approval_envelope_bytes",
     "build_note_aad",
     "compute_effect_fingerprint",
+    "generate_ed25519_keypair_b64",
     "generate_encryption_key_b64",
 ]

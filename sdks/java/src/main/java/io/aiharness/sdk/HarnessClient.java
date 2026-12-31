@@ -128,6 +128,60 @@ public final class HarnessClient implements AutoCloseable {
             "effect_fingerprint",
             "reviewed_at");
 
+    private static final Set<String> ACTION_SUMMARY_ITEM_KEYS = Set.of(
+            "action_id",
+            "idempotency_key",
+            "status",
+            "action_type",
+            "target_id",
+            "ticket_revision",
+            "actor",
+            "reviewer",
+            "policy_version",
+            "effect_fingerprint",
+            "receipt_id",
+            "reason",
+            "reconcile_attempts",
+            "manual_resolver_1",
+            "manual_resolver_2",
+            "expires_at",
+            "dispatch_expires_at",
+            "created_at",
+            "updated_at");
+
+    private static final Set<String> ACTION_LIST_RESPONSE_KEYS = Set.of(
+            "items",
+            "next_cursor");
+
+    private static final Set<String> ACTION_RESOLVE_RESPONSE_KEYS = Set.of(
+            "action_id",
+            "status",
+            "manual_resolver_1",
+            "manual_resolver_2",
+            "receipt_id",
+            "resolution_note",
+            "awaiting_second_operator",
+            "updated_at");
+
+    private static final Set<String> AUDIT_EVENT_ITEM_KEYS = Set.of(
+            "event_id",
+            "event_uuid",
+            "occurred_at",
+            "tenant",
+            "actor_role",
+            "event_type",
+            "run_id",
+            "action_id",
+            "subject",
+            "policy_version",
+            "effect_fingerprint",
+            "outcome",
+            "metadata");
+
+    private static final Set<String> AUDIT_EVENT_LIST_RESPONSE_KEYS = Set.of(
+            "items",
+            "next_since_event_id");
+
     private static final Set<String> HEALTH_RESPONSE_KEYS = Set.of(
             "status",
             "role");
@@ -447,6 +501,103 @@ public final class HarnessClient implements AutoCloseable {
 
         Map<String, Object> root = parseServerJsonObject(resp.rawBody(), resp.statusCode(), resp.sensitiveValues());
         return parseActionReviewResponse(root, resp.statusCode(), resp.sensitiveValues());
+    }
+
+    /**
+     * Executes {@code GET /v1/actions} (Reviewer Inbox; never returns decrypted notes).
+     */
+    public HarnessModels.ActionListResponse listActions(HarnessModels.ListActionsOptions options) {
+        ensureOpen();
+        List<String> queryParts = new ArrayList<>(3);
+        if (options != null) {
+            if (options.status() != null) {
+                queryParts.add("status=" + encodeRfc3986PathSegment(options.status().wireValue()));
+            }
+            if (options.limit() != null) {
+                int limit = options.limit().intValue();
+                if (limit < 1 || limit > 200) {
+                    throw new HarnessValidationException("limit must be between 1 and 200.", "limit");
+                }
+                queryParts.add("limit=" + limit);
+            }
+            if (options.cursor() != null) {
+                validateRequestIdentifier(options.cursor(), "cursor");
+                queryParts.add("cursor=" + encodeRfc3986PathSegment(options.cursor()));
+            }
+        }
+        String path = queryParts.isEmpty() ? "/v1/actions" : "/v1/actions?" + String.join("&", queryParts);
+        RawResponse resp = sendJson("GET", path, null, true, null, 200);
+        Map<String, Object> root = parseServerJsonObject(resp.rawBody(), resp.statusCode(), resp.sensitiveValues());
+        return parseActionListResponse(root, resp.statusCode(), resp.sensitiveValues());
+    }
+
+    /**
+     * Executes {@code POST /v1/actions/{action_id}/resolve} for dual-control manual resolution.
+     */
+    public HarnessModels.ActionResolveResponse resolveManualAction(
+            String actionId,
+            HarnessModels.ActionResolveRequest req) {
+        ensureOpen();
+        String encodedId = validateAndEncodeActionId(actionId);
+        if (req == null) {
+            throw new HarnessValidationException("ActionResolveRequest must not be null.", "req");
+        }
+        if (req.outcome() == null) {
+            throw new HarnessValidationException(
+                    "outcome must be 'confirmed_applied' or 'confirmed_not_applied'.",
+                    "outcome");
+        }
+        validateRequestIdentifier(req.effectFingerprint(), "effect_fingerprint");
+        if (req.receiptId() != null) {
+            validateRequestIdentifier(req.receiptId(), "receipt_id");
+        }
+        validateRequestText(req.resolutionNote(), "resolution_note", HarnessConstants.MAX_REASON_CHARS, true);
+
+        Map<String, Object> body = new LinkedHashMap<>(4);
+        body.put("outcome", req.outcome().wireValue());
+        body.put("effect_fingerprint", req.effectFingerprint());
+        if (req.receiptId() != null) {
+            body.put("receipt_id", req.receiptId());
+        }
+        body.put("resolution_note", req.resolutionNote());
+        byte[] payloadBytes = StrictJson.serializeBounded(body, HarnessConstants.MAX_REQUEST_BYTES);
+
+        String path = "/v1/actions/" + encodedId + "/resolve";
+        RawResponse resp = sendJson("POST", path, payloadBytes, true, req.resolutionNote(), 200);
+        Map<String, Object> root = parseServerJsonObject(resp.rawBody(), resp.statusCode(), resp.sensitiveValues());
+        return parseActionResolveResponse(root, resp.statusCode(), resp.sensitiveValues());
+    }
+
+    /**
+     * Executes {@code GET /v1/audit-events} for tenant-scoped paged append-only audit events.
+     */
+    public HarnessModels.AuditEventListResponse listAuditEvents(HarnessModels.ListAuditEventsOptions options) {
+        ensureOpen();
+        List<String> queryParts = new ArrayList<>(3);
+        if (options != null) {
+            if (options.sinceEventId() != null) {
+                long since = options.sinceEventId().longValue();
+                if (since < 0L) {
+                    throw new HarnessValidationException("since_event_id must be non-negative.", "since_event_id");
+                }
+                queryParts.add("since_event_id=" + since);
+            }
+            if (options.limit() != null) {
+                int limit = options.limit().intValue();
+                if (limit < 1 || limit > 500) {
+                    throw new HarnessValidationException("limit must be between 1 and 500.", "limit");
+                }
+                queryParts.add("limit=" + limit);
+            }
+            if (options.actionId() != null) {
+                validateRequestIdentifier(options.actionId(), "action_id");
+                queryParts.add("action_id=" + encodeRfc3986PathSegment(options.actionId()));
+            }
+        }
+        String path = queryParts.isEmpty() ? "/v1/audit-events" : "/v1/audit-events?" + String.join("&", queryParts);
+        RawResponse resp = sendJson("GET", path, null, true, null, 200);
+        Map<String, Object> root = parseServerJsonObject(resp.rawBody(), resp.statusCode(), resp.sensitiveValues());
+        return parseAuditEventListResponse(root, resp.statusCode(), resp.sensitiveValues());
     }
 
     /**
@@ -1057,6 +1208,185 @@ public final class HarnessClient implements AutoCloseable {
                 policyVersion,
                 effectFingerprint,
                 reviewedAt);
+    }
+
+    private static Map<String, Object> toStringKeyMap(
+            Object rawObj,
+            String schemaName,
+            int statusCode,
+            Collection<String> sensitiveValues) {
+        if (!(rawObj instanceof Map<?, ?> rawMap)) {
+            throw new HarnessTransportException(
+                    schemaName + " must be a JSON object.",
+                    statusCode,
+                    false,
+                    null,
+                    sensitiveValues);
+        }
+        Map<String, Object> out = new LinkedHashMap<>(rawMap.size());
+        for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
+            if (!(entry.getKey() instanceof String k)) {
+                throw new HarnessTransportException(
+                        schemaName + " object keys must be strings.",
+                        statusCode,
+                        false,
+                        null,
+                        sensitiveValues);
+            }
+            out.put(k, entry.getValue());
+        }
+        return out;
+    }
+
+    private static long readRequiredNonNegativeLong(
+            Map<String, Object> root,
+            String propertyName,
+            int statusCode,
+            Collection<String> sensitiveValues) {
+        Object val = root.get(propertyName);
+        if (!(val instanceof Long lVal) || lVal.longValue() < 0L) {
+            throw new HarnessTransportException(
+                    "Server response field '" + propertyName + "' must be a non-negative integer.",
+                    statusCode,
+                    false,
+                    null,
+                    sensitiveValues);
+        }
+        return lVal.longValue();
+    }
+
+    private static HarnessModels.ActionSummaryItem parseActionSummaryItem(
+            Object rawItem,
+            int statusCode,
+            Collection<String> sensitiveValues) {
+        Map<String, Object> item = toStringKeyMap(rawItem, "ActionSummaryItem", statusCode, sensitiveValues);
+        assertExactObjectKeys(item, ACTION_SUMMARY_ITEM_KEYS, "ActionSummaryItem", statusCode, sensitiveValues);
+
+        int attempts = 0;
+        if (item.containsKey("reconcile_attempts") && item.get("reconcile_attempts") != null) {
+            long rawAttempts = readRequiredNonNegativeLong(item, "reconcile_attempts", statusCode, sensitiveValues);
+            if (rawAttempts > Integer.MAX_VALUE) {
+                throw new HarnessTransportException(
+                        "Server response field 'reconcile_attempts' out of int range.",
+                        statusCode,
+                        false,
+                        null,
+                        sensitiveValues);
+            }
+            attempts = (int) rawAttempts;
+        }
+
+        return new HarnessModels.ActionSummaryItem(
+                readRequiredServerIdentifier(item, "action_id", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "idempotency_key", statusCode, sensitiveValues),
+                readRequiredServerActionStatus(item, "status", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "action_type", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "target_id", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "ticket_revision", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "actor", statusCode, sensitiveValues),
+                readOptionalServerIdentifier(item, "reviewer", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "policy_version", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "effect_fingerprint", statusCode, sensitiveValues),
+                readOptionalServerIdentifier(item, "receipt_id", statusCode, sensitiveValues),
+                readOptionalServerText(item, "reason", HarnessConstants.MAX_REASON_CHARS, true, statusCode, sensitiveValues),
+                attempts,
+                readOptionalServerIdentifier(item, "manual_resolver_1", statusCode, sensitiveValues),
+                readOptionalServerIdentifier(item, "manual_resolver_2", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "expires_at", statusCode, sensitiveValues),
+                readOptionalServerIdentifier(item, "dispatch_expires_at", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "created_at", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "updated_at", statusCode, sensitiveValues));
+    }
+
+    private static HarnessModels.ActionListResponse parseActionListResponse(
+            Map<String, Object> root,
+            int statusCode,
+            Collection<String> sensitiveValues) {
+        assertExactObjectKeys(root, ACTION_LIST_RESPONSE_KEYS, "ActionListResponse", statusCode, sensitiveValues);
+        Object rawItems = root.get("items");
+        if (!(rawItems instanceof List<?> list)) {
+            throw new HarnessTransportException(
+                    "ActionListResponse missing required array field 'items'.",
+                    statusCode,
+                    false,
+                    null,
+                    sensitiveValues);
+        }
+        List<HarnessModels.ActionSummaryItem> items = new ArrayList<>(list.size());
+        for (Object el : list) {
+            items.add(parseActionSummaryItem(el, statusCode, sensitiveValues));
+        }
+        String nextCursor = readOptionalServerIdentifier(root, "next_cursor", statusCode, sensitiveValues);
+        return new HarnessModels.ActionListResponse(items, nextCursor);
+    }
+
+    private static HarnessModels.ActionResolveResponse parseActionResolveResponse(
+            Map<String, Object> root,
+            int statusCode,
+            Collection<String> sensitiveValues) {
+        assertExactObjectKeys(root, ACTION_RESOLVE_RESPONSE_KEYS, "ActionResolveResponse", statusCode, sensitiveValues);
+        return new HarnessModels.ActionResolveResponse(
+                readRequiredServerIdentifier(root, "action_id", statusCode, sensitiveValues),
+                readRequiredServerActionStatus(root, "status", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(root, "manual_resolver_1", statusCode, sensitiveValues),
+                readOptionalServerIdentifier(root, "manual_resolver_2", statusCode, sensitiveValues),
+                readOptionalServerIdentifier(root, "receipt_id", statusCode, sensitiveValues),
+                readOptionalServerText(root, "resolution_note", HarnessConstants.MAX_REASON_CHARS, true, statusCode, sensitiveValues),
+                readRequiredServerBoolean(root, "awaiting_second_operator", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(root, "updated_at", statusCode, sensitiveValues));
+    }
+
+    private static HarnessModels.AuditEventItem parseAuditEventItem(
+            Object rawItem,
+            int statusCode,
+            Collection<String> sensitiveValues) {
+        Map<String, Object> item = toStringKeyMap(rawItem, "AuditEventItem", statusCode, sensitiveValues);
+        assertExactObjectKeys(item, AUDIT_EVENT_ITEM_KEYS, "AuditEventItem", statusCode, sensitiveValues);
+
+        long eventId = readRequiredNonNegativeLong(item, "event_id", statusCode, sensitiveValues);
+        Map<String, Object> metadata = Map.of();
+        if (item.containsKey("metadata") && item.get("metadata") != null) {
+            metadata = toStringKeyMap(item.get("metadata"), "AuditEventItem.metadata", statusCode, sensitiveValues);
+        }
+        return new HarnessModels.AuditEventItem(
+                eventId,
+                readRequiredServerIdentifier(item, "event_uuid", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "occurred_at", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "tenant", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "actor_role", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "event_type", statusCode, sensitiveValues),
+                readOptionalServerIdentifier(item, "run_id", statusCode, sensitiveValues),
+                readOptionalServerIdentifier(item, "action_id", statusCode, sensitiveValues),
+                readOptionalServerIdentifier(item, "subject", statusCode, sensitiveValues),
+                readOptionalServerIdentifier(item, "policy_version", statusCode, sensitiveValues),
+                readOptionalServerIdentifier(item, "effect_fingerprint", statusCode, sensitiveValues),
+                readRequiredServerIdentifier(item, "outcome", statusCode, sensitiveValues),
+                metadata);
+    }
+
+    private static HarnessModels.AuditEventListResponse parseAuditEventListResponse(
+            Map<String, Object> root,
+            int statusCode,
+            Collection<String> sensitiveValues) {
+        assertExactObjectKeys(root, AUDIT_EVENT_LIST_RESPONSE_KEYS, "AuditEventListResponse", statusCode, sensitiveValues);
+        Object rawItems = root.get("items");
+        if (!(rawItems instanceof List<?> list)) {
+            throw new HarnessTransportException(
+                    "AuditEventListResponse missing required array field 'items'.",
+                    statusCode,
+                    false,
+                    null,
+                    sensitiveValues);
+        }
+        List<HarnessModels.AuditEventItem> items = new ArrayList<>(list.size());
+        for (Object el : list) {
+            items.add(parseAuditEventItem(el, statusCode, sensitiveValues));
+        }
+        Long nextSince = null;
+        if (root.containsKey("next_since_event_id") && root.get("next_since_event_id") != null) {
+            nextSince = Long.valueOf(readRequiredNonNegativeLong(root, "next_since_event_id", statusCode, sensitiveValues));
+        }
+        return new HarnessModels.AuditEventListResponse(items, nextSince);
     }
 
     private static HarnessModels.HealthResponse parseHealthResponse(

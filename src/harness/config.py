@@ -15,9 +15,9 @@ import shlex
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
 
-DatabaseRole = Literal["api", "worker", "migration"]
+DatabaseRole = Literal["api", "worker", "migration", "metrics"]
 
-_VALID_DB_ROLES: frozenset[str] = frozenset({"api", "worker", "migration"})
+_VALID_DB_ROLES: frozenset[str] = frozenset({"api", "worker", "migration", "metrics"})
 _PLACEHOLDER_HOSTS: frozenset[str] = frozenset(
     {
         "example.invalid",
@@ -426,6 +426,11 @@ class APIConfig:
     cache_ttl_seconds: int = 30
     max_output_bytes: int = 65536
     review_window_seconds: int = 900
+    dispatch_window_seconds: int = 1800
+    approval_signing_key_id: str | None = None
+    approval_signing_key_b64: str | None = field(default=None, repr=False)
+    mcp_enabled: bool = True
+    public_base_url: str | None = None
     request_timeout_seconds: float = 10.0
     metrics_host: str = "127.0.0.1"
     metrics_port: int = 9109
@@ -465,6 +470,20 @@ class APIConfig:
         _require_int(self.cache_ttl_seconds, "cache_ttl_seconds", min_value=1)
         _require_int(self.max_output_bytes, "max_output_bytes", min_value=1)
         _require_int(self.review_window_seconds, "review_window_seconds", min_value=1)
+        _require_int(self.dispatch_window_seconds, "dispatch_window_seconds", min_value=1)
+        if (self.approval_signing_key_id is None) != (self.approval_signing_key_b64 is None):
+            raise ConfigError(
+                "approval_signing_key_id and approval_signing_key_b64 must be configured together"
+            )
+        if self.approval_signing_key_id is not None:
+            _validate_key_id(self.approval_signing_key_id, "approval_signing_key_id")
+            _require_non_empty_str(self.approval_signing_key_b64, "approval_signing_key_b64")
+        if not isinstance(self.mcp_enabled, bool):
+            raise ConfigError("mcp_enabled must be a boolean")
+        if self.public_base_url is not None:
+            object.__setattr__(
+                self, "public_base_url", validate_https_url(self.public_base_url, "public_base_url")
+            )
         timeout = _require_positive_float(self.request_timeout_seconds, "request_timeout_seconds")
         object.__setattr__(self, "request_timeout_seconds", timeout)
 
@@ -490,6 +509,11 @@ class APIConfig:
                     "cache_ttl_seconds",
                     "max_output_bytes",
                     "review_window_seconds",
+                    "dispatch_window_seconds",
+                    "approval_signing_key_id",
+                    "approval_signing_key_b64",
+                    "mcp_enabled",
+                    "public_base_url",
                     "request_timeout_seconds",
                     "metrics_host",
                     "metrics_port",
@@ -513,6 +537,11 @@ class APIConfig:
             cache_ttl_seconds=data.get("cache_ttl_seconds", 30),
             max_output_bytes=data.get("max_output_bytes", 65536),
             review_window_seconds=data.get("review_window_seconds", 900),
+            dispatch_window_seconds=data.get("dispatch_window_seconds", 1800),
+            approval_signing_key_id=data.get("approval_signing_key_id"),
+            approval_signing_key_b64=data.get("approval_signing_key_b64"),
+            mcp_enabled=data.get("mcp_enabled", True),
+            public_base_url=data.get("public_base_url"),
             request_timeout_seconds=data.get("request_timeout_seconds", 10.0),
             metrics_host=data.get("metrics_host", "127.0.0.1"),
             metrics_port=data.get("metrics_port", 9109),
@@ -533,6 +562,12 @@ class WorkerConfig:
     daily_write_limit: int = 0
     poll_interval_seconds: float = 0.5
     stale_sending_seconds: int = 90
+    approval_verify_keys: dict[str, str] = field(default_factory=dict, repr=False)
+    require_approval_signature: bool = False
+    worker_concurrency: int = 6
+    connector_max_writes_per_second: float = 0.0
+    listen_notifications: bool = True
+    reconcile_backoff_seconds: tuple[int, ...] = (10, 30, 120, 300)
     metrics_host: str = "127.0.0.1"
     metrics_port: int = 9108
     request_timeout_seconds: float = 15.0
@@ -568,6 +603,37 @@ class WorkerConfig:
         poll = _require_positive_float(self.poll_interval_seconds, "poll_interval_seconds")
         object.__setattr__(self, "poll_interval_seconds", poll)
         _require_int(self.stale_sending_seconds, "stale_sending_seconds", min_value=1)
+        if not isinstance(self.require_approval_signature, bool):
+            raise ConfigError("require_approval_signature must be a boolean")
+        if not isinstance(self.approval_verify_keys, Mapping):
+            raise ConfigError("approval_verify_keys must be a mapping of key_id -> public_key_b64")
+        clean_verify: dict[str, str] = {}
+        for kid, pub_b64 in self.approval_verify_keys.items():
+            clean_verify[_validate_key_id(kid, "approval_verify_keys key_id")] = _require_non_empty_str(
+                pub_b64, f"approval_verify_keys[{kid!r}]"
+            )
+        object.__setattr__(self, "approval_verify_keys", clean_verify)
+        if self.require_approval_signature and not clean_verify:
+            raise ConfigError(
+                "approval_verify_keys must be non-empty when require_approval_signature=True"
+            )
+        _require_int(self.worker_concurrency, "worker_concurrency", min_value=1, max_value=20)
+        if (
+            isinstance(self.connector_max_writes_per_second, bool)
+            or not isinstance(self.connector_max_writes_per_second, (int, float))
+            or not math.isfinite(float(self.connector_max_writes_per_second))
+            or float(self.connector_max_writes_per_second) < 0.0
+        ):
+            raise ConfigError("connector_max_writes_per_second must be a finite number >= 0")
+        object.__setattr__(
+            self, "connector_max_writes_per_second", float(self.connector_max_writes_per_second)
+        )
+        if not isinstance(self.listen_notifications, bool):
+            raise ConfigError("listen_notifications must be a boolean")
+        backoff = tuple(int(x) for x in self.reconcile_backoff_seconds)
+        if not backoff or any(x < 1 for x in backoff):
+            raise ConfigError("reconcile_backoff_seconds must be a non-empty sequence of positive ints")
+        object.__setattr__(self, "reconcile_backoff_seconds", backoff)
         _require_non_empty_str(self.metrics_host, "metrics_host")
         _require_int(self.metrics_port, "metrics_port", min_value=1, max_value=65535)
         timeout = _require_positive_float(self.request_timeout_seconds, "request_timeout_seconds")
@@ -592,6 +658,12 @@ class WorkerConfig:
                     "daily_write_limit",
                     "poll_interval_seconds",
                     "stale_sending_seconds",
+                    "approval_verify_keys",
+                    "require_approval_signature",
+                    "worker_concurrency",
+                    "connector_max_writes_per_second",
+                    "listen_notifications",
+                    "reconcile_backoff_seconds",
                     "metrics_host",
                     "metrics_port",
                     "request_timeout_seconds",
@@ -612,6 +684,12 @@ class WorkerConfig:
             daily_write_limit=data.get("daily_write_limit", 0),
             poll_interval_seconds=data.get("poll_interval_seconds", 0.5),
             stale_sending_seconds=data.get("stale_sending_seconds", 90),
+            approval_verify_keys=dict(data.get("approval_verify_keys") or {}),
+            require_approval_signature=data.get("require_approval_signature", False),
+            worker_concurrency=data.get("worker_concurrency", 6),
+            connector_max_writes_per_second=data.get("connector_max_writes_per_second", 0.0),
+            listen_notifications=data.get("listen_notifications", True),
+            reconcile_backoff_seconds=tuple(data.get("reconcile_backoff_seconds") or (10, 30, 120, 300)),
             metrics_host=data.get("metrics_host", "127.0.0.1"),
             metrics_port=data.get("metrics_port", 9108),
             request_timeout_seconds=data.get("request_timeout_seconds", 15.0),
