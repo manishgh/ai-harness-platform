@@ -1,3 +1,53 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: harness-migration-hook
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: ai-harness
+    app.kubernetes.io/component: migration-hook
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+automountServiceAccountToken: false
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: harness-migration-hook-netpol
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: migration-hook
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        {{- range .Values.network.databaseCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.postgres.port }}
+---
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -10,13 +60,14 @@ metadata:
 spec:
   backoffLimit: 3
   activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 86400
   template:
     metadata:
       labels:
         app.kubernetes.io/name: ai-harness
-        app.kubernetes.io/component: migration
+        app.kubernetes.io/component: migration-hook
     spec:
-      serviceAccountName: harness-migration
+      serviceAccountName: harness-migration-hook
       automountServiceAccountToken: false
       restartPolicy: Never
       securityContext:
@@ -26,9 +77,24 @@ spec:
           image: {{ include "ai-harness.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["harness", "migrate"]
+          env:
+            - name: POSTGRES_HOST
+              value: {{ .Values.postgres.host | quote }}
+            - name: POSTGRES_PORT
+              value: {{ .Values.postgres.port | quote }}
+            - name: POSTGRES_DB
+              value: {{ .Values.postgres.db | quote }}
+            - name: POSTGRES_SSLMODE
+              value: {{ .Values.postgres.sslmode | quote }}
+            - name: POSTGRES_REQUIRE_TLS
+              value: "true"
+            - name: POSTGRES_CONNECT_TIMEOUT
+              value: {{ .Values.postgres.connectTimeoutSeconds | quote }}
+            - name: POSTGRES_STATEMENT_TIMEOUT_MS
+              value: {{ .Values.postgres.statementTimeoutMs | quote }}
+            - name: PGSSLROOTCERT
+              value: "/etc/harness/db-ca/ca.crt"
           envFrom:
-            - configMapRef:
-                name: harness-config
             - secretRef:
                 name: {{ .Values.secrets.migration | quote }}
           resources:
@@ -45,7 +111,7 @@ spec:
         - name: db-ca
           secret:
             secretName: {{ .Values.secrets.dbCa | quote }}
-            defaultMode: 0440
+            defaultMode: 288
         - name: tmp
           emptyDir:
             medium: Memory

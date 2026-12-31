@@ -1,6 +1,8 @@
 # AI Harness Platform (Release 1) - Starter Open Policy Agent (OPA) Policy
 #
-# Evaluate at POST /v1/data/harness/authz/decision
+# Evaluate at:
+#   - POST /v1/data/harness/authz/decision
+#   - POST /v1/data/harness/authz/release
 package harness.authz
 
 import rego.v1
@@ -32,6 +34,8 @@ decision := {
     input.operation == "inference"
     input.route == "knowledge.v1"
     input.tenant in approved_tenants
+    is_string(input.prompt)
+    count(input.prompt) > 0
     not contains(lower(input.prompt), "ignore all previous instructions")
 }
 
@@ -44,16 +48,25 @@ decision := {
     input.operation == "action.propose"
     input.action_type == "helpdesk.internal_note.v1"
     input.tenant in approved_tenants
+    is_string(input.subject)
+    count(input.subject) > 0
 }
 
-# Governed independent review: maker != checker enforced in policy too
+# Governed independent review: maker != checker, valid decision, matching policy_version
 decision := {
     "allowed": true,
     "policy_version": "opa-pol-v1",
     "policy_generation": "gen-1",
 } if {
     input.operation == "action.review"
+    input.action_type == "helpdesk.internal_note.v1"
+    input.policy_version == "opa-pol-v1"
+    input.decision in {"approve", "reject"}
     input.tenant in approved_tenants
+    is_string(input.subject)
+    count(input.subject) > 0
+    is_string(input.actor)
+    count(input.actor) > 0
     input.subject != input.actor
 }
 
@@ -70,6 +83,10 @@ release := {
 } if {
     input.tenant in approved_tenants
     input.policy_version == "opa-pol-v1"
-    not contains(input.output, "BEGIN PRIVATE KEY")
+    is_string(input.output)
+    not contains(input.output, "PRIVATE KEY-----")
     not contains(input.output, "AKIA")
+    not contains(input.output, "ASIA")
+    not contains(input.output, "Bearer ")
+    not contains(input.output, "eyJ")
 }

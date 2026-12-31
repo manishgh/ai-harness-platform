@@ -10,20 +10,39 @@ Implements the exact customer boundary HTTPS contract from docs/integration.md:
 from __future__ import annotations
 
 import os
+import re
 import ssl
 from typing import Any, Protocol
 
+import anyio
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 import httpx
 
+from harness.config import ConfigError, validate_https_url
 from harness.models import (
     CacheScope,
     InferenceGenerateResponse,
     PolicyAuthorizeResponse,
     PolicyReleaseResponse,
 )
-from harness.strict_json import StrictJSONError, loads_strict_object
+from harness.strict_json import (
+    MAX_REQUEST_BYTES,
+    PayloadTooLargeError,
+    StrictJSONError,
+    loads_strict_object,
+)
+
+RELEASE_MAX_REQUEST_BYTES: int = 131_072  # 128 KiB to accommodate up to 64 KiB outputs + metadata
+_VERTEX_REGION_RE = re.compile(r"^[a-z0-9-]+$")
+_VERTEX_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SENSITIVE_OUTPUT_MARKERS: tuple[str, ...] = (
+    "PRIVATE KEY-----",
+    "AKIA",
+    "ASIA",
+    "Bearer ",
+    "eyJ",
+)
 
 
 class PolicyEvaluator(Protocol):
@@ -69,7 +88,14 @@ class StaticRulePolicyEvaluator:
 
         op = payload.get("operation")
         if op == "inference":
-            prompt = str(payload.get("prompt", ""))
+            prompt = payload.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                return PolicyAuthorizeResponse(
+                    allowed=False,
+                    policy_version=self._policy_version,
+                    policy_generation=self._policy_generation,
+                    reason="invalid_prompt",
+                )
             if "ignore all previous instructions" in prompt.lower():
                 return PolicyAuthorizeResponse(
                     allowed=False,
@@ -107,7 +133,15 @@ class StaticRulePolicyEvaluator:
             )
 
         if op == "action.review":
-            if payload.get("subject") == payload.get("actor"):
+            subject = str(payload.get("subject", "")).strip()
+            actor = str(payload.get("actor", "")).strip()
+            if (
+                payload.get("action_type") != "helpdesk.internal_note.v1"
+                or payload.get("decision") not in {"approve", "reject"}
+                or not subject
+                or not actor
+                or subject == actor
+            ):
                 return PolicyAuthorizeResponse(
                     allowed=False,
                     policy_version=self._policy_version,
@@ -128,8 +162,14 @@ class StaticRulePolicyEvaluator:
         )
 
     def release(self, payload: dict[str, Any]) -> PolicyReleaseResponse:
-        output = str(payload.get("output", ""))
-        if "BEGIN PRIVATE KEY" in output or "AKIA" in output:
+        output = payload.get("output")
+        if not isinstance(output, str):
+            return PolicyReleaseResponse(
+                allowed=False,
+                policy_version=self._policy_version,
+                reason="invalid_output",
+            )
+        if any(marker in output for marker in _SENSITIVE_OUTPUT_MARKERS):
             return PolicyReleaseResponse(
                 allowed=False,
                 policy_version=self._policy_version,
@@ -141,9 +181,20 @@ class StaticRulePolicyEvaluator:
 class OPAPolicyEvaluator:
     """Fail-closed OPA REST API evaluator targeting deploy/opa/harness_policy.rego."""
 
-    def __init__(self, opa_base_url: str, *, timeout_seconds: float = 3.0) -> None:
+    def __init__(
+        self,
+        opa_base_url: str,
+        *,
+        timeout_seconds: float = 3.0,
+        allow_insecure_http: bool = False,
+    ) -> None:
+        cleaned = opa_base_url.strip().rstrip("/")
+        if not allow_insecure_http:
+            cleaned = validate_https_url(cleaned, "opa_base_url")
+        elif not cleaned.startswith(("http://127.0.0.1", "http://localhost", "https://")):
+            raise ConfigError("Insecure OPA_BASE_URL is only permitted for localhost/127.0.0.1")
         self._client = httpx.Client(
-            base_url=opa_base_url.rstrip("/"),
+            base_url=cleaned,
             timeout=timeout_seconds,
             follow_redirects=False,
             trust_env=False,
@@ -193,7 +244,7 @@ class OpenAIInferenceProvider:
     def __init__(self, api_key: str, *, base_url: str = "https://api.openai.com/v1") -> None:
         self._api_key = api_key
         self._client = httpx.Client(
-            base_url=base_url.rstrip("/"),
+            base_url=validate_https_url(base_url, "openai_base_url"),
             timeout=httpx.Timeout(connect=3.0, read=20.0, write=5.0, pool=3.0),
             follow_redirects=False,
             trust_env=False,
@@ -224,7 +275,7 @@ class AnthropicInferenceProvider:
     def __init__(self, api_key: str, *, base_url: str = "https://api.anthropic.com/v1") -> None:
         self._api_key = api_key
         self._client = httpx.Client(
-            base_url=base_url.rstrip("/"),
+            base_url=validate_https_url(base_url, "anthropic_base_url"),
             timeout=httpx.Timeout(connect=3.0, read=20.0, write=5.0, pool=3.0),
             follow_redirects=False,
             trust_env=False,
@@ -254,6 +305,8 @@ class VertexAIInferenceProvider:
     """HTTPS adapter calling Google Cloud Vertex AI generateContent endpoint."""
 
     def __init__(self, *, project_id: str, bearer_token: str) -> None:
+        if not _VERTEX_REGION_RE.fullmatch(project_id):
+            raise ConfigError("VERTEX_PROJECT_ID contains invalid characters")
         self._project_id = project_id
         self._bearer_token = bearer_token
         self._client = httpx.Client(
@@ -263,8 +316,12 @@ class VertexAIInferenceProvider:
         )
 
     def generate(self, payload: dict[str, Any]) -> InferenceGenerateResponse:
-        region = str(payload["region"])
-        model = str(payload["model"])
+        region = str(payload.get("region", ""))
+        model = str(payload.get("model", ""))
+        if not _VERTEX_REGION_RE.fullmatch(region):
+            raise ValueError("Invalid Vertex AI region identifier")
+        if not _VERTEX_MODEL_RE.fullmatch(model):
+            raise ValueError("Invalid Vertex AI model identifier")
         url = (
             f"https://{region}-aiplatform.googleapis.com/v1/projects/{self._project_id}"
             f"/locations/{region}/publishers/google/models/{model}:generateContent"
@@ -292,7 +349,12 @@ def create_policy_inference_app(
     active_eval = evaluator or StaticRulePolicyEvaluator()
     active_provider = provider or DeterministicMockProvider()
 
-    app = FastAPI(title="AI Harness Reference Policy & Inference Boundary", version="1.0.0")
+    app = FastAPI(
+        title="AI Harness Reference Policy & Inference Boundary",
+        version="1.0.0",
+        docs_url=None,
+        redoc_url=None,
+    )
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -301,29 +363,58 @@ def create_policy_inference_app(
     @app.post("/v1/policy/authorize")
     async def authorize(request: Request) -> JSONResponse:
         try:
-            body = loads_strict_object(await request.body())
+            body = loads_strict_object(await request.body(), max_bytes=MAX_REQUEST_BYTES)
+        except PayloadTooLargeError:
+            return JSONResponse(status_code=413, content={"error": "payload_too_large"})
         except StrictJSONError as exc:
             return JSONResponse(status_code=400, content={"error": "invalid_json", "detail": str(exc)})
-        decision = active_eval.authorize(body)
-        return JSONResponse(status_code=200, content=decision.model_dump(mode="json"))
+        try:
+            decision = await anyio.to_thread.run_sync(active_eval.authorize, body)
+        except (httpx.HTTPError, ValueError):
+            return JSONResponse(status_code=503, content={"error": "policy_backend_unavailable"})
+        return JSONResponse(
+            status_code=200,
+            content=decision.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/v1/inference/generate")
     async def generate(request: Request) -> JSONResponse:
         try:
-            body = loads_strict_object(await request.body())
+            body = loads_strict_object(await request.body(), max_bytes=MAX_REQUEST_BYTES)
+        except PayloadTooLargeError:
+            return JSONResponse(status_code=413, content={"error": "payload_too_large"})
         except StrictJSONError as exc:
             return JSONResponse(status_code=400, content={"error": "invalid_json", "detail": str(exc)})
-        resp = active_provider.generate(body)
-        return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
+        try:
+            resp = await anyio.to_thread.run_sync(active_provider.generate, body)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": "invalid_request", "detail": str(exc)})
+        except (httpx.HTTPError, KeyError, IndexError):
+            return JSONResponse(status_code=502, content={"error": "inference_backend_failed"})
+        return JSONResponse(
+            status_code=200,
+            content=resp.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/v1/policy/release")
     async def release(request: Request) -> JSONResponse:
         try:
-            body = loads_strict_object(await request.body())
+            body = loads_strict_object(await request.body(), max_bytes=RELEASE_MAX_REQUEST_BYTES)
+        except PayloadTooLargeError:
+            return JSONResponse(status_code=413, content={"error": "payload_too_large"})
         except StrictJSONError as exc:
             return JSONResponse(status_code=400, content={"error": "invalid_json", "detail": str(exc)})
-        decision = active_eval.release(body)
-        return JSONResponse(status_code=200, content=decision.model_dump(mode="json"))
+        try:
+            decision = await anyio.to_thread.run_sync(active_eval.release, body)
+        except (httpx.HTTPError, ValueError):
+            return JSONResponse(status_code=503, content={"error": "policy_backend_unavailable"})
+        return JSONResponse(
+            status_code=200,
+            content=decision.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store"},
+        )
 
     return app
 
@@ -332,7 +423,12 @@ def main() -> None:
     import uvicorn
 
     opa_url = os.environ.get("OPA_BASE_URL", "").strip()
-    evaluator: PolicyEvaluator = OPAPolicyEvaluator(opa_url) if opa_url else StaticRulePolicyEvaluator()
+    allow_insecure_opa = os.environ.get("OPA_ALLOW_INSECURE_HTTP", "false").lower() == "true"
+    evaluator: PolicyEvaluator = (
+        OPAPolicyEvaluator(opa_url, allow_insecure_http=allow_insecure_opa)
+        if opa_url
+        else StaticRulePolicyEvaluator()
+    )
     provider_kind = os.environ.get("INFERENCE_PROVIDER", "mock").strip().lower()
     if provider_kind == "openai":
         provider: InferenceProvider = OpenAIInferenceProvider(os.environ["OPENAI_API_KEY"])
@@ -343,8 +439,18 @@ def main() -> None:
             project_id=os.environ["VERTEX_PROJECT_ID"],
             bearer_token=os.environ["VERTEX_BEARER_TOKEN"],
         )
-    else:
+    elif provider_kind == "mock":
         provider = DeterministicMockProvider()
+    else:
+        raise ConfigError(f"Unsupported INFERENCE_PROVIDER: {provider_kind!r}")
+
+    ca_file = os.environ.get("ADAPTER_TLS_CA_FILE", "").strip() or None
+    allow_no_client_cert = os.environ.get("ADAPTER_ALLOW_NO_CLIENT_CERT", "false").lower() == "true"
+    if not ca_file and not allow_no_client_cert:
+        raise ConfigError(
+            "ADAPTER_TLS_CA_FILE is required for mutual TLS client verification "
+            "(set ADAPTER_ALLOW_NO_CLIENT_CERT=true only for local testing)"
+        )
 
     app = create_policy_inference_app(evaluator=evaluator, provider=provider)
     uvicorn.run(
@@ -353,8 +459,8 @@ def main() -> None:
         port=int(os.environ.get("ADAPTER_BIND_PORT", "8444")),
         ssl_certfile=os.environ["ADAPTER_TLS_CERT_FILE"],
         ssl_keyfile=os.environ["ADAPTER_TLS_KEY_FILE"],
-        ssl_ca_certs=os.environ.get("ADAPTER_TLS_CA_FILE"),
-        ssl_cert_reqs=ssl.CERT_REQUIRED if os.environ.get("ADAPTER_TLS_CA_FILE") else ssl.CERT_NONE,
+        ssl_ca_certs=ca_file,
+        ssl_cert_reqs=ssl.CERT_REQUIRED if ca_file else ssl.CERT_NONE,
         access_log=False,
     )
 

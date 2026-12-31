@@ -325,4 +325,109 @@ def test_api_metrics_server_structured_logging_and_k8s_db_ca(harness_env, mint_j
     # Validate deploy/otel-collector.yaml parses cleanly and configures redaction
     otel_doc = yaml.safe_load((REPO_ROOT / "deploy" / "otel-collector.yaml").read_text(encoding="utf-8"))
     assert "redaction" in otel_doc["processors"]
+    assert "transform/redact_log_body" in otel_doc["processors"]
     assert otel_doc["processors"]["redaction"]["allow_all_keys"] is False
+
+
+def test_api_slo_metrics_account_for_4xx_5xx_policy_denials_and_timeouts(
+    harness_env, mint_jwt, clock
+) -> None:
+    stack = harness_env()
+    client = TestClient(stack["app"])
+    externals = stack["externals"]
+
+    # 1. Policy denial -> status=403, outcome=policy_denied
+    externals.allow_authorize = False
+    r_deny = client.post(
+        "/v1/inference",
+        json={"run_id": "slo-deny", "route": "knowledge.v1", "prompt": "blocked"},
+        headers={"Authorization": f"Bearer {mint_jwt()}"},
+    )
+    assert r_deny.status_code == 403
+    externals.allow_authorize = True
+
+    # 1b. Upstream 5xx non-timeout -> status=502, outcome=error
+    externals.fail_generate = True
+    r_502 = client.post(
+        "/v1/inference",
+        json={"run_id": "slo-502", "route": "knowledge.v1", "prompt": "fail upstream"},
+        headers={"Authorization": f"Bearer {mint_jwt()}"},
+    )
+    assert r_502.status_code == 502
+    externals.fail_generate = False
+
+    # 2. Unauthorized write attempt -> 401 + unauthorized_write_attempts_total
+    r_unauth = client.post(
+        "/v1/actions",
+        json={
+            "run_id": "slo-unauth",
+            "idempotency_key": "slo-idem-unauth",
+            "action_type": "helpdesk.internal_note.v1",
+            "target_id": "T-1",
+            "ticket_revision": "rev-1",
+            "note": "hello",
+        },
+    )
+    assert r_unauth.status_code == 401
+
+    # 3. Duplicate conflicting idempotency key -> 409 + duplicate_write_attempts_total
+    tok = mint_jwt(sub="actor-slo")
+    r_ok = client.post(
+        "/v1/actions",
+        json={
+            "run_id": "slo-a1",
+            "idempotency_key": "slo-idem-dup",
+            "action_type": "helpdesk.internal_note.v1",
+            "target_id": "T-1",
+            "ticket_revision": "rev-1",
+            "note": "first note",
+        },
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert r_ok.status_code == 201
+    r_dup = client.post(
+        "/v1/actions",
+        json={
+            "run_id": "slo-a2",
+            "idempotency_key": "slo-idem-dup",
+            "action_type": "helpdesk.internal_note.v1",
+            "target_id": "T-1",
+            "ticket_revision": "rev-1",
+            "note": "mutated note",
+        },
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert r_dup.status_code == 409
+
+    # 4. Upstream timeout -> status=503, outcome=timeout + harness_http_request_timeouts_total
+    timeout_transport = httpx.MockTransport(
+        lambda _req: (_ for _ in ()).throw(httpx.ReadTimeout("simulated timeout"))
+    )
+    timeout_app = create_app(
+        stack["app"].state.config,
+        ledger=stack["api_ledger"],
+        policy_client=PolicyInferenceClient.from_config(
+            stack["app"].state.config,
+            policy_transport=timeout_transport,
+            inference_transport=timeout_transport,
+        ),
+        clock=clock.now,
+    )
+    tc_timeout = TestClient(timeout_app)
+    r_to = tc_timeout.post(
+        "/v1/inference",
+        json={"run_id": "slo-to", "route": "knowledge.v1", "prompt": "slow"},
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert r_to.status_code == 503
+    timeout_prom = timeout_app.state.telemetry.render_prometheus()
+    assert 'harness_http_requests_total{route="/v1/inference",status="503",outcome="timeout"} 1' in timeout_prom
+    assert 'harness_http_request_timeouts_total{route="/v1/inference",outcome="timeout"} 1' in timeout_prom
+
+    prom = stack["app"].state.telemetry.render_prometheus()
+    assert 'harness_http_requests_total{route="/v1/inference",status="403",outcome="policy_denied"} 1' in prom
+    assert 'harness_http_requests_total{route="/v1/inference",status="502",outcome="error"} 1' in prom
+    assert 'harness_http_requests_total{route="/v1/actions",status="401",outcome="client_error"} 1' in prom
+    assert 'harness_http_requests_total{route="/v1/actions",status="409",outcome="client_error"} 1' in prom
+    assert "harness_duplicate_write_attempts_total 1" in prom
+    assert "harness_unauthorized_write_attempts_total 1" in prom

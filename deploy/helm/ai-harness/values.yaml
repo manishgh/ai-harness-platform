@@ -1,5 +1,5 @@
 # Safe Release 1 defaults (writes and exact response cache disabled by default).
-# Replace image.digest, endpoints, CIDRs, and secret names in your site values file.
+# Replace image.repository, image.digest, endpoints, CIDRs, and secret names in your site values file.
 
 image:
   repository: registry.example.invalid/platform/ai-harness
@@ -17,6 +17,9 @@ endpoints:
   policyBaseUrl: https://policy.example.invalid
   inferenceBaseUrl: https://inference.example.invalid
   connectorBaseUrl: https://connector.example.invalid
+  policyPort: 443
+  inferencePort: 443
+  connectorPort: 443
 
 postgres:
   host: db.example.invalid

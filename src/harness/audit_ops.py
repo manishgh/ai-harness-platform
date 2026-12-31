@@ -19,7 +19,22 @@ from harness.crypto import NoteCipher, build_note_aad
 from harness.ledger import Ledger, LedgerError, RoleViolationError, format_utc_timestamp, normalize_postgres_dsn
 from harness.strict_json import canonical_json
 
-_FORBIDDEN_AUDIT_KEYS: frozenset[str] = frozenset({"prompt", "note", "output", "encrypted_note", "token"})
+_FORBIDDEN_AUDIT_KEYS: frozenset[str] = frozenset(
+    {"prompt", "note", "internal_note", "output", "encrypted_note", "token", "authorization", "api_key", "password"}
+)
+
+
+def _scrub_metadata(value: Any) -> Any:
+    """Recursively remove forbidden sensitive keys from exported audit metadata."""
+    if isinstance(value, dict):
+        return {
+            str(k): _scrub_metadata(v)
+            for k, v in value.items()
+            if str(k).lower() not in _FORBIDDEN_AUDIT_KEYS
+        }
+    if isinstance(value, list):
+        return [_scrub_metadata(item) for item in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -53,22 +68,29 @@ class LocalWormDirectorySink:
     """Append-only local directory WORM sink using O_CREAT | O_EXCL to forbid overwrites."""
 
     def __init__(self, base_dir: Path | str) -> None:
-        self._base_dir = Path(base_dir)
+        self._base_dir = Path(base_dir).resolve()
         self._base_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def base_dir(self) -> Path:
         return self._base_dir
 
+    def _safe_child(self, filename: str) -> Path:
+        if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
+            raise ValueError(f"Unsafe WORM filename rejected: {filename!r}")
+        resolved = (self._base_dir / filename).resolve()
+        if resolved.parent != self._base_dir:
+            raise ValueError(f"WORM filename escapes archive root: {filename!r}")
+        return resolved
+
     def _write_exclusive(self, path: Path, data: bytes) -> None:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_BINARY"):
             flags |= os.O_BINARY
         fd = os.open(str(path), flags, 0o444)
-        try:
-            os.write(fd, data)
-        finally:
-            os.close(fd)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
 
     def write_immutable_batch(
         self,
@@ -77,8 +99,8 @@ class LocalWormDirectorySink:
         ndjson_bytes: bytes,
         manifest: AuditBatchManifest,
     ) -> None:
-        ndjson_path = self._base_dir / manifest.ndjson_filename
-        manifest_path = self._base_dir / f"{batch_id}.manifest.json"
+        ndjson_path = self._safe_child(manifest.ndjson_filename)
+        manifest_path = self._safe_child(f"{batch_id}.manifest.json")
         self._write_exclusive(ndjson_path, ndjson_bytes)
         manifest_bytes = (canonical_json(asdict(manifest)) + "\n").encode("utf-8")
         self._write_exclusive(manifest_path, manifest_bytes)
@@ -131,6 +153,7 @@ class S3ObjectLockSink:
                 Key=f"{self._prefix}{key_suffix}",
                 Body=body,
                 ContentType=ctype,
+                IfNoneMatch="*",
                 ChecksumAlgorithm="SHA256",
                 ObjectLockMode="COMPLIANCE",
                 ObjectLockRetainUntilDate=retain_until,
@@ -151,11 +174,10 @@ def export_audit_batch(
     exported_at: datetime | None = None,
 ) -> AuditBatchManifest | None:
     """Export append-only audit_events > since_event_id into an immutable hash-chained batch."""
-    all_events = [
-        ev for ev in ledger.list_audit_events() if ev.event_id > since_event_id
-    ]
-    all_events.sort(key=lambda e: e.event_id)
-    batch = all_events[: max(1, int(limit))]
+    batch = ledger.list_audit_events(
+        since_event_id=int(since_event_id),
+        limit=max(1, int(limit)),
+    )
     if not batch:
         return None
 
@@ -174,9 +196,7 @@ def export_audit_batch(
             "policy_version": ev.policy_version,
             "effect_fingerprint": ev.effect_fingerprint,
             "outcome": ev.outcome,
-            "metadata": {
-                k: v for k, v in ev.metadata.items() if k.lower() not in _FORBIDDEN_AUDIT_KEYS
-            },
+            "metadata": _scrub_metadata(ev.metadata),
         }
         lines.append(canonical_json(row))
 
@@ -206,18 +226,26 @@ def export_audit_batch(
 
 
 def verify_worm_chain(base_dir: Path | str) -> dict[str, Any]:
-    """Verify every exported NDJSON file's SHA-256 and the full manifest hash chain."""
-    root = Path(base_dir)
+    """Verify every exported NDJSON file's SHA-256, line bounds, and full manifest hash chain."""
+    root = Path(base_dir).resolve()
     manifest_files = sorted(root.glob("*.manifest.json"))
     prev_hash: str | None = None
+    prev_max_event_id: int | None = None
     total_records = 0
 
     for mf in manifest_files:
         doc = json.loads(mf.read_text(encoding="utf-8"))
-        ndjson_path = root / doc["ndjson_filename"]
+        filename = str(doc.get("ndjson_filename", ""))
+        if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
+            raise ValueError(f"Unsafe ndjson_filename in manifest {mf.name}")
+        ndjson_path = (root / filename).resolve()
+        if ndjson_path.parent != root:
+            raise ValueError(f"Manifest {mf.name} references path outside archive root")
         if not ndjson_path.is_file():
             raise ValueError(f"Missing NDJSON payload file {ndjson_path.name}")
-        actual_ndjson_sha = hashlib.sha256(ndjson_path.read_bytes()).hexdigest()
+
+        raw_bytes = ndjson_path.read_bytes()
+        actual_ndjson_sha = hashlib.sha256(raw_bytes).hexdigest()
         if actual_ndjson_sha != doc["ndjson_sha256"]:
             raise ValueError(f"Tampered NDJSON checksum detected in {ndjson_path.name}")
         if doc["prev_manifest_sha256"] != prev_hash:
@@ -228,8 +256,24 @@ def verify_worm_chain(base_dir: Path | str) -> dict[str, Any]:
         if expected_manifest_sha != doc["manifest_sha256"]:
             raise ValueError(f"Tampered manifest checksum detected in {mf.name}")
 
+        lines = [line for line in raw_bytes.decode("utf-8").splitlines() if line.strip()]
+        expected_count = int(doc["record_count"])
+        if len(lines) != expected_count or expected_count < 1:
+            raise ValueError(f"Record count mismatch in {mf.name}")
+        min_id = int(doc["min_event_id"])
+        max_id = int(doc["max_event_id"])
+        if min_id > max_id:
+            raise ValueError(f"Invalid event_id range in {mf.name}")
+        if prev_max_event_id is not None and min_id <= prev_max_event_id:
+            raise ValueError(f"Overlapping or non-monotonic event_id range at {mf.name}")
+        first_row = json.loads(lines[0])
+        last_row = json.loads(lines[-1])
+        if int(first_row["event_id"]) != min_id or int(last_row["event_id"]) != max_id:
+            raise ValueError(f"NDJSON boundary event_ids do not match manifest {mf.name}")
+
         prev_hash = doc["manifest_sha256"]
-        total_records += int(doc["record_count"])
+        prev_max_event_id = max_id
+        total_records += expected_count
 
     return {
         "batches_verified": len(manifest_files),
@@ -244,7 +288,7 @@ def reencrypt_active_notes(
     old_cipher: NoteCipher,
     new_cipher: NoteCipher,
 ) -> int:
-    """Re-encrypt pending and queued action notes from old_cipher to new_cipher (migration role)."""
+    """Re-encrypt non-terminal action notes from old_cipher to new_cipher (migration role)."""
     if db_config.role != "migration":
         raise RoleViolationError("reencrypt_active_notes requires db.role == 'migration'")
 
@@ -258,16 +302,17 @@ def reencrypt_active_notes(
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 "SELECT action_id, tenant, idempotency_key, encrypted_note FROM actions "
-                "WHERE status IN ('pending', 'queued')"
+                "WHERE status IN ('pending', 'queued', 'sending', 'unknown')"
             ).fetchall()
             # Temporarily allow migration-role ciphertext re-encryption while preserving immutability triggers after
             conn.execute("DROP TRIGGER IF EXISTS trg_actions_immutable_fields")
             try:
                 for action_id, tenant, idem_key, enc_note in rows:
-                    if str(enc_note).startswith(f"v1:{new_cipher.key_id}:"):
+                    enc_str = str(enc_note)
+                    if enc_str.startswith(f"v1:{new_cipher.key_id}:") or enc_str.startswith("shredded:"):
                         continue
                     aad = build_note_aad(str(tenant), action_id=str(action_id), idempotency_key=str(idem_key))
-                    plaintext = old_cipher.decrypt(str(enc_note), aad)
+                    plaintext = old_cipher.decrypt(enc_str, aad)
                     new_enc = new_cipher.encrypt(plaintext, aad)
                     conn.execute(
                         "UPDATE actions SET encrypted_note = ?, updated_at = ? WHERE action_id = ?",
@@ -313,25 +358,25 @@ def reencrypt_active_notes(
             conn.close()
         return rotated
 
-    # PostgreSQL migration-role rotation path
+    # PostgreSQL online migration-role rotation (no table-wide trigger disable / ACCESS EXCLUSIVE lock)
     try:
         import psycopg
     except ImportError as exc:
         raise LedgerError("psycopg is required for PostgreSQL key rotation") from exc
 
-    with psycopg.connect(normalize_postgres_dsn(db_config.dsn), autocommit=False) as conn:
-        with conn.cursor() as cur:
-            cur.execute("ALTER TABLE actions DISABLE TRIGGER trg_actions_guardrails")
-            try:
+    try:
+        with psycopg.connect(normalize_postgres_dsn(db_config.dsn), autocommit=False) as conn:
+            with conn.cursor() as cur:
                 cur.execute(
                     "SELECT action_id, tenant, idempotency_key, encrypted_note FROM actions "
-                    "WHERE status IN ('pending', 'queued') FOR UPDATE"
+                    "WHERE status IN ('pending', 'queued', 'sending', 'unknown') FOR UPDATE"
                 )
                 for action_id, tenant, idem_key, enc_note in cur.fetchall():
-                    if str(enc_note).startswith(f"v1:{new_cipher.key_id}:"):
+                    enc_str = str(enc_note)
+                    if enc_str.startswith(f"v1:{new_cipher.key_id}:") or enc_str.startswith("shredded:"):
                         continue
                     aad = build_note_aad(str(tenant), action_id=str(action_id), idempotency_key=str(idem_key))
-                    plaintext = old_cipher.decrypt(str(enc_note), aad)
+                    plaintext = old_cipher.decrypt(enc_str, aad)
                     new_enc = new_cipher.encrypt(plaintext, aad)
                     cur.execute(
                         "UPDATE actions SET encrypted_note = %s, updated_at = now() WHERE action_id = %s",
@@ -349,9 +394,9 @@ def reencrypt_active_notes(
                         ),
                     )
                     rotated += 1
-            finally:
-                cur.execute("ALTER TABLE actions ENABLE TRIGGER trg_actions_guardrails")
-        conn.commit()
+            conn.commit()
+    except Exception as exc:
+        raise LedgerError(f"Failed during PostgreSQL active note key rotation: {exc}") from exc
     return rotated
 
 
@@ -368,9 +413,10 @@ def crypto_shred_expired_notes(
     if retention_days < 0:
         raise ConfigError("retention_days must be >= 0")
 
-    cutoff_dt = (now or datetime.now(timezone.utc)) - timedelta(days=retention_days)
+    current_dt = now or datetime.now(timezone.utc)
+    cutoff_dt = current_dt - timedelta(days=retention_days)
     cutoff_iso = format_utc_timestamp(cutoff_dt)
-    now_iso = format_utc_timestamp(now or datetime.now(timezone.utc))
+    now_iso = format_utc_timestamp(current_dt)
     shred_marker = f"shredded:v1:{now_iso[:10]}"
     shredded = 0
 
@@ -433,7 +479,42 @@ def crypto_shred_expired_notes(
             conn.close()
         return shredded
 
-    raise LedgerError("Use PostgreSQL migration maintenance script for Postgres retention shredding")
+    # PostgreSQL online migration-role crypto-shredding (trigger allows shredded:v1:* on terminal rows)
+    try:
+        import psycopg
+    except ImportError as exc:
+        raise LedgerError("psycopg is required for PostgreSQL retention shredding") from exc
+
+    try:
+        with psycopg.connect(normalize_postgres_dsn(db_config.dsn), autocommit=False) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT action_id FROM actions "
+                    "WHERE tenant = %s AND status IN ('done','rejected','expired','blocked') "
+                    "AND updated_at <= %s AND encrypted_note NOT LIKE 'shredded:%%' FOR UPDATE",
+                    (tenant, cutoff_dt),
+                )
+                for (action_id,) in cur.fetchall():
+                    cur.execute(
+                        "UPDATE actions SET encrypted_note = %s WHERE action_id = %s",
+                        (shred_marker, action_id),
+                    )
+                    cur.execute(
+                        "INSERT INTO audit_events "
+                        "(event_uuid, tenant, actor_role, event_type, action_id, outcome, metadata_json) "
+                        "VALUES (%s, %s, 'migration', 'retention.crypto_shred', %s, 'shredded', %s::jsonb)",
+                        (
+                            str(uuid.uuid4()),
+                            tenant,
+                            action_id,
+                            canonical_json({"retention_days": retention_days}),
+                        ),
+                    )
+                    shredded += 1
+            conn.commit()
+    except Exception as exc:
+        raise LedgerError(f"Failed during PostgreSQL tenant retention crypto-shredding: {exc}") from exc
+    return shredded
 
 
 __all__ = [

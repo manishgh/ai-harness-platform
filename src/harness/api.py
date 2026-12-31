@@ -30,6 +30,7 @@ import time
 from typing import Any, TypeVar
 import uuid
 
+import anyio
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
@@ -74,12 +75,38 @@ class _BodyTooLargeError(Exception):
     """Internal sentinel raised when a streamed request body exceeds MAX_REQUEST_BYTES."""
 
 
+def _normalize_metrics_route(path: str) -> str:
+    """Map concrete /v1/* paths onto bounded Prometheus route labels (zero high-cardinality IDs)."""
+    if path == "/v1/inference":
+        return "/v1/inference"
+    if path == "/v1/actions":
+        return "/v1/actions"
+    if path.startswith("/v1/actions/"):
+        rest = path[len("/v1/actions/") :]
+        if rest.endswith("/reviews") and "/" not in rest[: -len("/reviews")]:
+            return "/v1/actions/{action_id}/reviews"
+        if "/" not in rest:
+            return "/v1/actions/{action_id}"
+    return "/v1/other"
+
+
 class StrictRequestGuardMiddleware:
     """Pure ASGI middleware enforcing 32 KiB request caps and Cache-Control: no-store."""
 
-    def __init__(self, app: ASGIApp, *, max_request_bytes: int = MAX_REQUEST_BYTES) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        max_request_bytes: int = MAX_REQUEST_BYTES,
+        telemetry: APITelemetry | None = None,
+    ) -> None:
         self._app = app
         self._max_request_bytes = max_request_bytes
+        self._telemetry = telemetry
+
+    def _record_middleware_error(self, path: str, status_code: int) -> None:
+        if self._telemetry is not None and path.startswith("/v1/"):
+            self._telemetry.record_http(_normalize_metrics_route(path), status_code, "client_error")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -97,6 +124,7 @@ class StrictRequestGuardMiddleware:
                 if name.lower() == b"content-length"
             ]
             if len(content_lengths) > 1:
+                self._record_middleware_error(path, 400)
                 await self._send_json_error(
                     send,
                     status_code=400,
@@ -108,6 +136,7 @@ class StrictRequestGuardMiddleware:
                 try:
                     declared = int(content_lengths[0].decode("ascii").strip())
                 except (UnicodeDecodeError, ValueError):
+                    self._record_middleware_error(path, 400)
                     await self._send_json_error(
                         send,
                         status_code=400,
@@ -116,6 +145,7 @@ class StrictRequestGuardMiddleware:
                     )
                     return
                 if declared < 0:
+                    self._record_middleware_error(path, 400)
                     await self._send_json_error(
                         send,
                         status_code=400,
@@ -124,6 +154,7 @@ class StrictRequestGuardMiddleware:
                     )
                     return
                 if declared > self._max_request_bytes:
+                    self._record_middleware_error(path, 413)
                     await self._send_json_error(
                         send,
                         status_code=413,
@@ -165,6 +196,7 @@ class StrictRequestGuardMiddleware:
             await self._app(scope, guarded_receive, hardened_send)
         except _BodyTooLargeError:
             if not response_started:
+                self._record_middleware_error(path, 413)
                 await self._send_json_error(
                     send,
                     status_code=413,
@@ -207,6 +239,8 @@ class APITelemetry:
         self.inference_release_denials: int = 0
         self.action_proposals: int = 0
         self.action_reviews: int = 0
+        self.duplicate_write_attempts_total: int = 0
+        self.unauthorized_write_attempts_total: int = 0
         # Pre-initialized Prometheus series matching deploy/alerts.yaml
         self._http_requests: dict[tuple[str, str, str], int] = {
             ("/v1/inference", "200", "ok"): 0,
@@ -250,6 +284,8 @@ class APITelemetry:
                 "inference_release_denials": self.inference_release_denials,
                 "action_proposals": self.action_proposals,
                 "action_reviews": self.action_reviews,
+                "duplicate_write_attempts_total": self.duplicate_write_attempts_total,
+                "unauthorized_write_attempts_total": self.unauthorized_write_attempts_total,
             }
 
     def render_prometheus(
@@ -264,6 +300,8 @@ class APITelemetry:
             http_timeouts = dict(self._http_timeouts)
             policy_denials = self.policy_denials
             release_denials = self.inference_release_denials
+            dup_writes = self.duplicate_write_attempts_total
+            unauth_writes = self.unauthorized_write_attempts_total
 
         lines: list[str] = [
             "# HELP harness_http_requests_total Total API HTTP requests by route, status, and outcome.",
@@ -296,6 +334,12 @@ class APITelemetry:
                 "# HELP harness_audit_write_failures_total Total transactional audit ledger write failures.",
                 "# TYPE harness_audit_write_failures_total counter",
                 f"harness_audit_write_failures_total {audit_write_failures}",
+                "# HELP harness_duplicate_write_attempts_total Total conflicting duplicate write proposal attempts.",
+                "# TYPE harness_duplicate_write_attempts_total counter",
+                f"harness_duplicate_write_attempts_total {dup_writes}",
+                "# HELP harness_unauthorized_write_attempts_total Total unauthorized write or self-review attempts.",
+                "# TYPE harness_unauthorized_write_attempts_total counter",
+                f"harness_unauthorized_write_attempts_total {unauth_writes}",
             ]
         )
 
@@ -550,7 +594,31 @@ def create_app(
         docs_url=None,
         redoc_url=None,
     )
-    app.add_middleware(StrictRequestGuardMiddleware, max_request_bytes=MAX_REQUEST_BYTES)
+    app.add_middleware(
+        StrictRequestGuardMiddleware,
+        max_request_bytes=MAX_REQUEST_BYTES,
+        telemetry=telemetry,
+    )
+
+    def _fail(
+        route: str,
+        status_code: int,
+        code: str,
+        detail: str,
+        *,
+        outcome: str | None = None,
+        is_timeout: bool = False,
+    ) -> JSONResponse:
+        resolved_outcome = outcome
+        if resolved_outcome is None:
+            if is_timeout:
+                resolved_outcome = "timeout"
+            elif status_code >= 500:
+                resolved_outcome = "error"
+            else:
+                resolved_outcome = "client_error"
+        telemetry.record_http(route, status_code, resolved_outcome, is_timeout=is_timeout)
+        return _error_response(status_code, code, detail)
 
     # Expose handles on app.state for inspection in tests and operations
     app.state.config = config
@@ -567,7 +635,12 @@ def create_app(
         return authenticator.verify_token(token)
 
     @app.exception_handler(AuthError)
-    async def _auth_error_handler(_request: Request, exc: AuthError) -> JSONResponse:
+    async def _auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
+        path = request.url.path
+        if path.startswith("/v1/"):
+            telemetry.record_http(_normalize_metrics_route(path), exc.status_code, "client_error")
+            if path.startswith("/v1/actions"):
+                telemetry.inc("unauthorized_write_attempts_total")
         return _error_response(exc.status_code, exc.code, exc.message)
 
     @app.get("/healthz", tags=["probes"], summary="Liveness probe (independent of DB)")
@@ -575,7 +648,7 @@ def create_app(
         return {"status": "ok", "role": "api"}
 
     @app.get("/readyz", tags=["probes"], summary="Readiness probe (verifies database)")
-    async def readyz() -> Response:
+    def readyz() -> Response:
         if active_ledger.ping():
             return JSONResponse(status_code=200, content={"status": "ready"})
         return JSONResponse(status_code=503, content={"status": "not_ready"})
@@ -590,281 +663,307 @@ def create_app(
         request: Request,
         principal: Principal = Depends(authenticate),
     ) -> Response:
+        route = "/v1/inference"
         telemetry.inc("inference_requests")
         parsed = await _parse_strict_body(request, InferenceRequest)
         if isinstance(parsed, JSONResponse):
+            telemetry.record_http(route, parsed.status_code, "client_error")
             return parsed
         req = parsed
 
-        # Step 2: Live input & entitlement authorization (fail closed)
-        try:
-            authz = active_policy_client.authorize(
-                {
-                    "operation": "inference",
-                    "route": req.route,
-                    "run_id": req.run_id,
-                    "tenant": principal.tenant,
-                    "app": principal.app,
-                    "subject": principal.sub,
-                    "prompt": req.prompt,
-                }
-            )
-        except TransportError:
-            return _error_response(
-                503,
-                "policy_unavailable",
-                "Policy authorization service is unavailable",
-            )
-
-        if not authz.allowed:
-            telemetry.inc("policy_denials")
+        def _handle_inference() -> Response:
+            # Step 2: Live input & entitlement authorization (fail closed)
             try:
-                active_ledger.record_api_audit(
-                    tenant=principal.tenant,
-                    event_type="inference.denied",
-                    outcome="denied",
-                    run_id=req.run_id,
-                    subject=principal.sub,
-                    policy_version=authz.policy_version,
-                    metadata={"route": req.route, "reason": authz.reason or "policy_denied"},
+                authz = active_policy_client.authorize(
+                    {
+                        "operation": "inference",
+                        "route": req.route,
+                        "run_id": req.run_id,
+                        "tenant": principal.tenant,
+                        "app": principal.app,
+                        "subject": principal.sub,
+                        "prompt": req.prompt,
+                    }
                 )
-            except LedgerError:
-                pass
-            return _error_response(403, "policy_denied", authz.reason or "Inference denied by policy")
-
-        if not (authz.provider and authz.model and authz.region and authz.data_classification):
-            return _error_response(
-                503,
-                "incomplete_policy_decision",
-                "Policy decision missing required provider, model, region, or data_classification",
-            )
-
-        # Step 3: Optional bounded in-process exact cache check (off by default)
-        cache_key = active_cache.make_key(
-            tenant=principal.tenant,
-            sub=principal.sub,
-            app=principal.app,
-            route=req.route,
-            prompt=req.prompt,
-            policy_generation=authz.policy_generation,
-            cache_scope=authz.cache_scope,
-        )
-        cached_entry = active_cache.get(cache_key)
-        is_cached = cached_entry is not None
-
-        if cached_entry is not None:
-            output_text = cached_entry.output
-            provider = cached_entry.provider
-            model_name = cached_entry.model
-            region = cached_entry.region
-        else:
-            # Step 4: Atomically reserve daily per-tenant inference slot + audit event
-            try:
-                active_ledger.reserve_inference_slot(
-                    tenant=principal.tenant,
-                    daily_limit=config.daily_inference_limit,
-                    run_id=req.run_id,
-                    subject=principal.sub,
-                    policy_version=authz.policy_version,
-                )
-            except QuotaExceededError:
-                return _error_response(
-                    429,
-                    "quota_exceeded",
-                    "Daily per-tenant inference quota exhausted",
-                )
-            except (AuditWriteError, LedgerError):
-                return _error_response(
+            except TransportError as exc:
+                return _fail(
+                    route,
                     503,
-                    "ledger_unavailable",
-                    "Unable to persist inference reservation and audit event",
+                    "policy_unavailable",
+                    "Policy authorization service is unavailable",
+                    is_timeout=exc.is_timeout,
                 )
 
-            # Step 5: Generate via configured HTTPS service (no automatic retry)
+            if not authz.allowed:
+                telemetry.inc("policy_denials")
+                try:
+                    active_ledger.record_api_audit(
+                        tenant=principal.tenant,
+                        event_type="inference.denied",
+                        outcome="denied",
+                        run_id=req.run_id,
+                        subject=principal.sub,
+                        policy_version=authz.policy_version,
+                        metadata={"route": req.route, "reason": authz.reason or "policy_denied"},
+                    )
+                except LedgerError:
+                    pass
+                return _fail(
+                    route,
+                    403,
+                    "policy_denied",
+                    authz.reason or "Inference denied by policy",
+                    outcome="policy_denied",
+                )
+
+            if not (authz.provider and authz.model and authz.region and authz.data_classification):
+                return _fail(
+                    route,
+                    503,
+                    "incomplete_policy_decision",
+                    "Policy decision missing required provider, model, region, or data_classification",
+                )
+
+            # Step 3: Optional bounded in-process exact cache check (off by default)
+            cache_key = active_cache.make_key(
+                tenant=principal.tenant,
+                sub=principal.sub,
+                app=principal.app,
+                route=req.route,
+                prompt=req.prompt,
+                policy_generation=authz.policy_generation,
+                cache_scope=authz.cache_scope,
+            )
+            cached_entry = active_cache.get(cache_key)
+            is_cached = cached_entry is not None
+
+            if cached_entry is not None:
+                output_text = cached_entry.output
+                provider = cached_entry.provider
+                model_name = cached_entry.model
+                region = cached_entry.region
+            else:
+                # Step 4: Atomically reserve daily per-tenant inference slot + audit event
+                try:
+                    active_ledger.reserve_inference_slot(
+                        tenant=principal.tenant,
+                        daily_limit=config.daily_inference_limit,
+                        run_id=req.run_id,
+                        subject=principal.sub,
+                        policy_version=authz.policy_version,
+                    )
+                except QuotaExceededError:
+                    return _fail(
+                        route,
+                        429,
+                        "quota_exceeded",
+                        "Daily per-tenant inference quota exhausted",
+                    )
+                except (AuditWriteError, LedgerError):
+                    return _fail(
+                        route,
+                        503,
+                        "ledger_unavailable",
+                        "Unable to persist inference reservation and audit event",
+                    )
+
+                # Step 5: Generate via configured HTTPS service (no automatic retry)
+                try:
+                    generated = active_policy_client.generate(
+                        {
+                            "run_id": req.run_id,
+                            "route": req.route,
+                            "tenant": principal.tenant,
+                            "provider": authz.provider,
+                            "model": authz.model,
+                            "region": authz.region,
+                            "data_classification": authz.data_classification,
+                            "policy_version": authz.policy_version,
+                            "prompt": req.prompt,
+                        }
+                    )
+                except TransportError as exc:
+                    return _fail(
+                        route,
+                        502,
+                        "inference_failed",
+                        "Upstream inference provider call failed; reservation consumed",
+                        is_timeout=exc.is_timeout,
+                    )
+
+                if len(generated.output.encode("utf-8")) > config.max_output_bytes:
+                    return _fail(
+                        route,
+                        502,
+                        "invalid_provider_output",
+                        "Upstream inference output exceeded configured byte cap",
+                    )
+                if (
+                    generated.provider != authz.provider
+                    or generated.model != authz.model
+                    or generated.region != authz.region
+                ):
+                    return _fail(
+                        route,
+                        502,
+                        "routing_mismatch",
+                        "Upstream inference response did not match policy-approved routing",
+                    )
+
+                output_text = generated.output
+                provider = generated.provider
+                model_name = generated.model
+                region = generated.region
+
+            # Step 6: Fresh output authorization on BOTH cache hits and misses
             try:
-                generated = active_policy_client.generate(
+                release = active_policy_client.release(
                     {
                         "run_id": req.run_id,
                         "route": req.route,
                         "tenant": principal.tenant,
-                        "provider": authz.provider,
-                        "model": authz.model,
-                        "region": authz.region,
-                        "data_classification": authz.data_classification,
+                        "app": principal.app,
+                        "subject": principal.sub,
                         "policy_version": authz.policy_version,
-                        "prompt": req.prompt,
+                        "output": output_text,
+                        "cached": is_cached,
+                        "provider": provider,
+                        "model": model_name,
+                        "region": region,
+                        "data_classification": authz.data_classification,
                     }
                 )
-            except TransportError:
-                return _error_response(
-                    502,
-                    "inference_failed",
-                    "Upstream inference provider call failed; reservation consumed",
+            except TransportError as exc:
+                if is_cached:
+                    active_cache.record_rejected_hit(cache_key)
+                return _fail(
+                    route,
+                    503,
+                    "release_unavailable",
+                    "Output release authorization service is unavailable",
+                    is_timeout=exc.is_timeout,
                 )
 
-            if len(generated.output.encode("utf-8")) > config.max_output_bytes:
-                return _error_response(
-                    502,
-                    "invalid_provider_output",
-                    "Upstream inference output exceeded configured byte cap",
+            if release.policy_version != authz.policy_version:
+                telemetry.inc("inference_release_denials")
+                if is_cached:
+                    active_cache.record_rejected_hit(cache_key)
+                try:
+                    active_ledger.record_api_audit(
+                        tenant=principal.tenant,
+                        event_type="inference.release_blocked",
+                        outcome="policy_revision_mismatch",
+                        run_id=req.run_id,
+                        subject=principal.sub,
+                        policy_version=release.policy_version,
+                        metadata={"expected_policy_version": authz.policy_version, "cached": is_cached},
+                    )
+                except LedgerError:
+                    pass
+                return _fail(
+                    route,
+                    409,
+                    "policy_revision_changed",
+                    "Policy revision changed before output release; delivery stopped",
                 )
-            if (
-                generated.provider != authz.provider
-                or generated.model != authz.model
-                or generated.region != authz.region
-            ):
-                return _error_response(
-                    502,
-                    "routing_mismatch",
-                    "Upstream inference response did not match policy-approved routing",
+
+            if not release.allowed:
+                telemetry.inc("policy_denials")
+                telemetry.inc("inference_release_denials")
+                if is_cached:
+                    active_cache.record_rejected_hit(cache_key)
+                try:
+                    active_ledger.record_api_audit(
+                        tenant=principal.tenant,
+                        event_type="inference.release_blocked",
+                        outcome="denied",
+                        run_id=req.run_id,
+                        subject=principal.sub,
+                        policy_version=release.policy_version,
+                        metadata={"cached": is_cached, "reason": release.reason or "release_denied"},
+                    )
+                except LedgerError:
+                    pass
+                return _fail(
+                    route,
+                    403,
+                    "release_denied",
+                    release.reason or "Output release denied by policy",
+                    outcome="policy_denied",
                 )
 
-            output_text = generated.output
-            provider = generated.provider
-            model_name = generated.model
-            region = generated.region
-
-        # Step 6: Fresh output authorization on BOTH cache hits and misses
-        try:
-            release = active_policy_client.release(
-                {
-                    "run_id": req.run_id,
-                    "route": req.route,
-                    "tenant": principal.tenant,
-                    "app": principal.app,
-                    "subject": principal.sub,
-                    "policy_version": authz.policy_version,
-                    "output": output_text,
-                    "cached": is_cached,
-                    "provider": provider,
-                    "model": model_name,
-                    "region": region,
-                    "data_classification": authz.data_classification,
-                }
-            )
-        except TransportError:
-            if is_cached:
-                active_cache.record_rejected_hit(cache_key)
-            return _error_response(
-                503,
-                "release_unavailable",
-                "Output release authorization service is unavailable",
-            )
-
-        if release.policy_version != authz.policy_version:
-            telemetry.inc("inference_release_denials")
-            if is_cached:
-                active_cache.record_rejected_hit(cache_key)
+            # Record release audit BEFORE returning text to caller (fail closed on audit error)
             try:
-                active_ledger.record_api_audit(
+                active_ledger.record_inference_release(
                     tenant=principal.tenant,
-                    event_type="inference.release_blocked",
-                    outcome="policy_revision_mismatch",
                     run_id=req.run_id,
                     subject=principal.sub,
                     policy_version=release.policy_version,
-                    metadata={"expected_policy_version": authz.policy_version, "cached": is_cached},
-                )
-            except LedgerError:
-                pass
-            return _error_response(
-                409,
-                "policy_revision_changed",
-                "Policy revision changed before output release; delivery stopped",
-            )
-
-        if not release.allowed:
-            telemetry.inc("policy_denials")
-            telemetry.inc("inference_release_denials")
-            if is_cached:
-                active_cache.record_rejected_hit(cache_key)
-            try:
-                active_ledger.record_api_audit(
-                    tenant=principal.tenant,
-                    event_type="inference.release_blocked",
-                    outcome="denied",
-                    run_id=req.run_id,
-                    subject=principal.sub,
-                    policy_version=release.policy_version,
-                    metadata={"cached": is_cached, "reason": release.reason or "release_denied"},
-                )
-            except LedgerError:
-                pass
-            return _error_response(
-                403,
-                "release_denied",
-                release.reason or "Output release denied by policy",
-            )
-
-        # Record release audit BEFORE returning text to caller (fail closed on audit error)
-        try:
-            active_ledger.record_inference_release(
-                tenant=principal.tenant,
-                run_id=req.run_id,
-                subject=principal.sub,
-                policy_version=release.policy_version,
-                cached=is_cached,
-                provider=provider,
-                model=model_name,
-                region=region,
-            )
-        except (AuditWriteError, LedgerError):
-            if is_cached:
-                active_cache.record_rejected_hit(cache_key)
-            return _error_response(
-                503,
-                "audit_write_failed",
-                "Failed to persist release audit event; response withheld",
-            )
-
-        if is_cached:
-            telemetry.inc("inference_cache_hits")
-        elif cache_key is not None and active_cache.enabled:
-            active_cache.put(
-                cache_key,
-                CachedInference(
-                    output=output_text,
+                    cached=is_cached,
                     provider=provider,
                     model=model_name,
                     region=region,
-                    policy_version=authz.policy_version,
-                    policy_generation=authz.policy_generation,
-                    data_classification=authz.data_classification,
-                ),
+                )
+            except (AuditWriteError, LedgerError):
+                if is_cached:
+                    active_cache.record_rejected_hit(cache_key)
+                return _fail(
+                    route,
+                    503,
+                    "audit_write_failed",
+                    "Failed to persist release audit event; response withheld",
+                )
+
+            if is_cached:
+                telemetry.inc("inference_cache_hits")
+            elif cache_key is not None and active_cache.enabled:
+                active_cache.put(
+                    cache_key,
+                    CachedInference(
+                        output=output_text,
+                        provider=provider,
+                        model=model_name,
+                        region=region,
+                        policy_version=authz.policy_version,
+                        policy_generation=authz.policy_generation,
+                        data_classification=authz.data_classification,
+                    ),
+                )
+
+            resp_model = InferenceResponse(
+                run_id=req.run_id,
+                route=req.route,
+                output=output_text,
+                policy_version=release.policy_version,
+                provider=provider,
+                model=model_name,
+                region=region,
+                data_classification=authz.data_classification,
+                cached=is_cached,
+            )
+            telemetry.record_http(route, 200, "ok")
+            log_event(
+                api_logger,
+                role="api",
+                event="inference.released",
+                tenant=principal.tenant,
+                run_id=req.run_id,
+                route=req.route,
+                policy_version=release.policy_version,
+                provider=provider,
+                model=model_name,
+                region=region,
+                cached=is_cached,
+                status_code=200,
+                outcome="ok",
+            )
+            return JSONResponse(
+                status_code=200,
+                content=resp_model.model_dump(mode="json"),
+                headers={"Cache-Control": "no-store"},
             )
 
-        resp_model = InferenceResponse(
-            run_id=req.run_id,
-            route=req.route,
-            output=output_text,
-            policy_version=release.policy_version,
-            provider=provider,
-            model=model_name,
-            region=region,
-            data_classification=authz.data_classification,
-            cached=is_cached,
-        )
-        telemetry.record_http("/v1/inference", 200, "ok")
-        log_event(
-            api_logger,
-            role="api",
-            event="inference.released",
-            tenant=principal.tenant,
-            run_id=req.run_id,
-            route=req.route,
-            policy_version=release.policy_version,
-            provider=provider,
-            model=model_name,
-            region=region,
-            cached=is_cached,
-            status_code=200,
-            outcome="ok",
-        )
-        return JSONResponse(
-            status_code=200,
-            content=resp_model.model_dump(mode="json"),
-            headers={"Cache-Control": "no-store"},
-        )
+        return await anyio.to_thread.run_sync(_handle_inference)
 
     @app.post(
         "/v1/actions",
@@ -877,129 +976,140 @@ def create_app(
         request: Request,
         principal: Principal = Depends(authenticate),
     ) -> Response:
+        route = "/v1/actions"
         telemetry.inc("action_proposals")
         parsed = await _parse_strict_body(request, ActionProposalRequest)
         if isinstance(parsed, JSONResponse):
+            telemetry.record_http(route, parsed.status_code, "client_error")
             return parsed
         req = parsed
 
-        try:
-            authz = active_policy_client.authorize(
-                {
-                    "operation": "action.propose",
-                    "action_type": req.action_type,
-                    "run_id": req.run_id,
-                    "idempotency_key": req.idempotency_key,
-                    "target_id": req.target_id,
-                    "ticket_revision": req.ticket_revision,
-                    "tenant": principal.tenant,
-                    "app": principal.app,
-                    "subject": principal.sub,
-                }
-            )
-        except TransportError:
-            return _error_response(
-                503,
-                "policy_unavailable",
-                "Policy authorization service is unavailable",
-            )
-
-        if not authz.allowed:
-            telemetry.inc("policy_denials")
+        def _handle_action_proposal() -> Response:
             try:
-                active_ledger.record_api_audit(
-                    tenant=principal.tenant,
-                    event_type="action.propose_denied",
-                    outcome="denied",
-                    run_id=req.run_id,
-                    subject=principal.sub,
-                    policy_version=authz.policy_version,
-                    metadata={"action_type": req.action_type, "target_id": req.target_id},
+                authz = active_policy_client.authorize(
+                    {
+                        "operation": "action.propose",
+                        "action_type": req.action_type,
+                        "run_id": req.run_id,
+                        "idempotency_key": req.idempotency_key,
+                        "target_id": req.target_id,
+                        "ticket_revision": req.ticket_revision,
+                        "tenant": principal.tenant,
+                        "app": principal.app,
+                        "subject": principal.sub,
+                    }
                 )
-            except LedgerError:
-                pass
-            return _error_response(
-                403,
-                "policy_denied",
-                authz.reason or "Action proposal denied by policy",
-            )
+            except TransportError as exc:
+                return _fail(
+                    route,
+                    503,
+                    "policy_unavailable",
+                    "Policy authorization service is unavailable",
+                    is_timeout=exc.is_timeout,
+                )
 
-        try:
-            fingerprint = compute_effect_fingerprint(
-                tenant=principal.tenant,
-                action_type=req.action_type,
-                target_id=req.target_id,
-                ticket_revision=req.ticket_revision,
-                note=req.note,
-                idempotency_key=req.idempotency_key,
-            )
-            action_id = f"act_{uuid.uuid4().hex}"
-            aad = build_note_aad(
-                principal.tenant,
-                action_id=action_id,
-                idempotency_key=req.idempotency_key,
-            )
-            encrypted_note = cipher.encrypt(req.note, aad)
-        except CryptoError:
-            return _error_response(500, "crypto_error", "Failed to encrypt action payload")
+            if not authz.allowed:
+                telemetry.inc("policy_denials")
+                try:
+                    active_ledger.record_api_audit(
+                        tenant=principal.tenant,
+                        event_type="action.propose_denied",
+                        outcome="denied",
+                        run_id=req.run_id,
+                        subject=principal.sub,
+                        policy_version=authz.policy_version,
+                        metadata={"action_type": req.action_type, "target_id": req.target_id},
+                    )
+                except LedgerError:
+                    pass
+                return _fail(
+                    route,
+                    403,
+                    "policy_denied",
+                    authz.reason or "Action proposal denied by policy",
+                    outcome="policy_denied",
+                )
 
-        try:
-            record, created = active_ledger.propose_action(
+            try:
+                fingerprint = compute_effect_fingerprint(
+                    tenant=principal.tenant,
+                    action_type=req.action_type,
+                    target_id=req.target_id,
+                    ticket_revision=req.ticket_revision,
+                    note=req.note,
+                    idempotency_key=req.idempotency_key,
+                )
+                action_id = f"act_{uuid.uuid4().hex}"
+                aad = build_note_aad(
+                    principal.tenant,
+                    action_id=action_id,
+                    idempotency_key=req.idempotency_key,
+                )
+                encrypted_note = cipher.encrypt(req.note, aad)
+            except CryptoError:
+                return _fail(route, 500, "crypto_error", "Failed to encrypt action payload")
+
+            try:
+                record, created = active_ledger.propose_action(
+                    tenant=principal.tenant,
+                    idempotency_key=req.idempotency_key,
+                    run_id=req.run_id,
+                    action_type=req.action_type,
+                    target_id=req.target_id,
+                    ticket_revision=req.ticket_revision,
+                    encrypted_note=encrypted_note,
+                    effect_fingerprint=fingerprint,
+                    actor_sub=principal.sub,
+                    policy_version=authz.policy_version,
+                    review_window_seconds=config.review_window_seconds,
+                    action_id=action_id,
+                )
+            except ConflictError as exc:
+                telemetry.inc("duplicate_write_attempts_total")
+                return _fail(route, 409, "idempotency_conflict", str(exc))
+            except (AuditWriteError, LedgerError):
+                return _fail(
+                    route,
+                    503,
+                    "ledger_unavailable",
+                    "Failed to persist action proposal and audit event",
+                )
+
+            resp_model = ActionProposalResponse(
+                action_id=record.action_id,
+                idempotency_key=record.idempotency_key,
+                status=record.status,
+                action_type=record.action_type,
+                target_id=record.target_id,
+                ticket_revision=record.ticket_revision,
+                actor=record.actor_sub,
+                policy_version=record.policy_version,
+                effect_fingerprint=record.effect_fingerprint,
+                expires_at=format_utc_timestamp(record.expires_at),
+                created_at=format_utc_timestamp(record.created_at),
+            )
+            status_code = 201 if created else 200
+            telemetry.record_http(route, status_code, "ok")
+            log_event(
+                api_logger,
+                role="api",
+                event="action.proposed",
                 tenant=principal.tenant,
-                idempotency_key=req.idempotency_key,
                 run_id=req.run_id,
-                action_type=req.action_type,
-                target_id=req.target_id,
-                ticket_revision=req.ticket_revision,
-                encrypted_note=encrypted_note,
-                effect_fingerprint=fingerprint,
-                actor_sub=principal.sub,
-                policy_version=authz.policy_version,
-                review_window_seconds=config.review_window_seconds,
-                action_id=action_id,
+                action_id=record.action_id,
+                action_type=record.action_type,
+                policy_version=record.policy_version,
+                effect_fingerprint=record.effect_fingerprint,
+                status_code=status_code,
+                outcome="created" if created else "idempotent_replay",
             )
-        except ConflictError as exc:
-            return _error_response(409, "idempotency_conflict", str(exc))
-        except (AuditWriteError, LedgerError):
-            return _error_response(
-                503,
-                "ledger_unavailable",
-                "Failed to persist action proposal and audit event",
+            return JSONResponse(
+                status_code=status_code,
+                content=resp_model.model_dump(mode="json"),
+                headers={"Cache-Control": "no-store"},
             )
 
-        resp_model = ActionProposalResponse(
-            action_id=record.action_id,
-            idempotency_key=record.idempotency_key,
-            status=record.status,
-            action_type=record.action_type,
-            target_id=record.target_id,
-            ticket_revision=record.ticket_revision,
-            actor=record.actor_sub,
-            policy_version=record.policy_version,
-            effect_fingerprint=record.effect_fingerprint,
-            expires_at=format_utc_timestamp(record.expires_at),
-            created_at=format_utc_timestamp(record.created_at),
-        )
-        status_code = 201 if created else 200
-        telemetry.record_http("/v1/actions", status_code, "ok")
-        log_event(
-            api_logger,
-            role="api",
-            event="action.proposed",
-            tenant=principal.tenant,
-            run_id=req.run_id,
-            action_id=record.action_id,
-            action_type=record.action_type,
-            policy_version=record.policy_version,
-            effect_fingerprint=record.effect_fingerprint,
-            status_code=status_code,
-            outcome="created" if created else "idempotent_replay",
-        )
-        return JSONResponse(
-            status_code=status_code,
-            content=resp_model.model_dump(mode="json"),
-            headers={"Cache-Control": "no-store"},
-        )
+        return await anyio.to_thread.run_sync(_handle_action_proposal)
 
     @app.get(
         "/v1/actions/{action_id}",
@@ -1007,26 +1117,30 @@ def create_app(
         tags=["actions"],
         summary="Inspect a governed action proposal, decrypted note, and binding metadata",
     )
-    async def get_action(
+    def get_action(
         action_id: str,
         principal: Principal = Depends(authenticate),
     ) -> Response:
+        route = "/v1/actions/{action_id}"
         try:
             record = active_ledger.get_action(principal.tenant, action_id)
         except NotFoundError:
-            return _error_response(404, "not_found", "Action not found")
+            return _fail(route, 404, "not_found", "Action not found")
         except LedgerError:
-            return _error_response(503, "ledger_unavailable", "Unable to read action state")
+            return _fail(route, 503, "ledger_unavailable", "Unable to read action state")
 
-        try:
-            aad = build_note_aad(
-                record.tenant,
-                action_id=record.action_id,
-                idempotency_key=record.idempotency_key,
-            )
-            plaintext_note = cipher.decrypt(record.encrypted_note, aad)
-        except CryptoError:
-            return _error_response(500, "crypto_error", "Failed to decrypt action note")
+        if record.encrypted_note.startswith("shredded:"):
+            plaintext_note = "[REDACTED: SHREDDED PER RETENTION POLICY]"
+        else:
+            try:
+                aad = build_note_aad(
+                    record.tenant,
+                    action_id=record.action_id,
+                    idempotency_key=record.idempotency_key,
+                )
+                plaintext_note = cipher.decrypt(record.encrypted_note, aad)
+            except CryptoError:
+                return _fail(route, 500, "crypto_error", "Failed to decrypt action note")
 
         resp_model = ActionInspectionResponse(
             action_id=record.action_id,
@@ -1046,7 +1160,7 @@ def create_app(
             created_at=format_utc_timestamp(record.created_at),
             updated_at=format_utc_timestamp(record.updated_at),
         )
-        telemetry.record_http("/v1/actions/{action_id}", 200, "ok")
+        telemetry.record_http(route, 200, "ok")
         log_event(
             api_logger,
             role="api",
@@ -1074,129 +1188,143 @@ def create_app(
         request: Request,
         principal: Principal = Depends(authenticate),
     ) -> Response:
+        route = "/v1/actions/{action_id}/reviews"
         telemetry.inc("action_reviews")
         parsed = await _parse_strict_body(request, ActionReviewRequest)
         if isinstance(parsed, JSONResponse):
+            telemetry.record_http(route, parsed.status_code, "client_error")
             return parsed
         req = parsed
 
-        try:
-            existing = active_ledger.get_action(principal.tenant, action_id)
-        except NotFoundError:
-            return _error_response(404, "not_found", "Action not found")
-        except LedgerError:
-            return _error_response(503, "ledger_unavailable", "Unable to read action state")
-
-        if principal.sub == existing.actor_sub:
-            return _error_response(
-                403,
-                "self_review_forbidden",
-                "Action reviewer must be independent from the proposing actor",
-            )
-
-        try:
-            authz = active_policy_client.authorize(
-                {
-                    "operation": "action.review",
-                    "action_id": existing.action_id,
-                    "action_type": existing.action_type,
-                    "target_id": existing.target_id,
-                    "ticket_revision": existing.ticket_revision,
-                    "decision": req.decision,
-                    "effect_fingerprint": req.effect_fingerprint,
-                    "policy_version": req.policy_version,
-                    "actor": existing.actor_sub,
-                    "tenant": principal.tenant,
-                    "app": principal.app,
-                    "subject": principal.sub,
-                }
-            )
-        except TransportError:
-            return _error_response(
-                503,
-                "policy_unavailable",
-                "Policy authorization service is unavailable",
-            )
-
-        if not authz.allowed:
-            telemetry.inc("policy_denials")
+        def _handle_review() -> Response:
             try:
-                active_ledger.record_api_audit(
-                    tenant=principal.tenant,
-                    event_type="action.review_denied",
-                    outcome="denied",
-                    action_id=existing.action_id,
-                    subject=principal.sub,
-                    policy_version=authz.policy_version,
-                    effect_fingerprint=existing.effect_fingerprint,
-                    metadata={"decision": req.decision},
-                )
+                existing = active_ledger.get_action(principal.tenant, action_id)
+            except NotFoundError:
+                return _fail(route, 404, "not_found", "Action not found")
             except LedgerError:
-                pass
-            return _error_response(
-                403,
-                "policy_denied",
-                authz.reason or "Action review denied by policy",
-            )
+                return _fail(route, 503, "ledger_unavailable", "Unable to read action state")
 
-        if authz.policy_version != req.policy_version:
-            return _error_response(
-                409,
-                "policy_version_mismatch",
-                "Policy version changed since proposal; review rejected",
-            )
+            if principal.sub == existing.actor_sub:
+                telemetry.inc("unauthorized_write_attempts_total")
+                return _fail(
+                    route,
+                    403,
+                    "self_review_forbidden",
+                    "Action reviewer must be independent from the proposing actor",
+                )
 
-        try:
-            updated = active_ledger.review_action(
+            try:
+                authz = active_policy_client.authorize(
+                    {
+                        "operation": "action.review",
+                        "action_id": existing.action_id,
+                        "action_type": existing.action_type,
+                        "target_id": existing.target_id,
+                        "ticket_revision": existing.ticket_revision,
+                        "decision": req.decision,
+                        "effect_fingerprint": req.effect_fingerprint,
+                        "policy_version": req.policy_version,
+                        "actor": existing.actor_sub,
+                        "tenant": principal.tenant,
+                        "app": principal.app,
+                        "subject": principal.sub,
+                    }
+                )
+            except TransportError as exc:
+                return _fail(
+                    route,
+                    503,
+                    "policy_unavailable",
+                    "Policy authorization service is unavailable",
+                    is_timeout=exc.is_timeout,
+                )
+
+            if not authz.allowed:
+                telemetry.inc("policy_denials")
+                try:
+                    active_ledger.record_api_audit(
+                        tenant=principal.tenant,
+                        event_type="action.review_denied",
+                        outcome="denied",
+                        action_id=existing.action_id,
+                        subject=principal.sub,
+                        policy_version=authz.policy_version,
+                        effect_fingerprint=existing.effect_fingerprint,
+                        metadata={"decision": req.decision},
+                    )
+                except LedgerError:
+                    pass
+                return _fail(
+                    route,
+                    403,
+                    "policy_denied",
+                    authz.reason or "Action review denied by policy",
+                    outcome="policy_denied",
+                )
+
+            if authz.policy_version != req.policy_version:
+                return _fail(
+                    route,
+                    409,
+                    "policy_version_mismatch",
+                    "Policy version changed since proposal; review rejected",
+                )
+
+            try:
+                updated = active_ledger.review_action(
+                    tenant=principal.tenant,
+                    action_id=action_id,
+                    reviewer_sub=principal.sub,
+                    decision=req.decision,
+                    effect_fingerprint=req.effect_fingerprint,
+                    policy_version=req.policy_version,
+                    reason=req.reason,
+                )
+            except NotFoundError:
+                return _fail(route, 404, "not_found", "Action not found")
+            except SelfReviewError as exc:
+                telemetry.inc("unauthorized_write_attempts_total")
+                return _fail(route, 403, "self_review_forbidden", str(exc))
+            except ConflictError as exc:
+                return _fail(route, 409, "review_conflict", str(exc))
+            except (AuditWriteError, LedgerError):
+                return _fail(
+                    route,
+                    503,
+                    "ledger_unavailable",
+                    "Failed to persist review decision and audit event",
+                )
+
+            reviewed_at = updated.reviewed_at or updated.updated_at
+            resp_model = ActionReviewResponse(
+                action_id=updated.action_id,
+                status=updated.status,
+                reviewer=updated.reviewer_sub or principal.sub,
+                policy_version=updated.policy_version,
+                effect_fingerprint=updated.effect_fingerprint,
+                reviewed_at=format_utc_timestamp(reviewed_at),
+            )
+            telemetry.record_http(route, 200, "ok")
+            log_event(
+                api_logger,
+                role="api",
+                event="action.reviewed",
                 tenant=principal.tenant,
-                action_id=action_id,
-                reviewer_sub=principal.sub,
+                action_id=updated.action_id,
                 decision=req.decision,
-                effect_fingerprint=req.effect_fingerprint,
-                policy_version=req.policy_version,
-                reason=req.reason,
+                status=updated.status.value,
+                policy_version=updated.policy_version,
+                effect_fingerprint=updated.effect_fingerprint,
+                status_code=200,
+                outcome="ok",
             )
-        except NotFoundError:
-            return _error_response(404, "not_found", "Action not found")
-        except SelfReviewError as exc:
-            return _error_response(403, "self_review_forbidden", str(exc))
-        except ConflictError as exc:
-            return _error_response(409, "review_conflict", str(exc))
-        except (AuditWriteError, LedgerError):
-            return _error_response(
-                503,
-                "ledger_unavailable",
-                "Failed to persist review decision and audit event",
+            return JSONResponse(
+                status_code=200,
+                content=resp_model.model_dump(mode="json"),
+                headers={"Cache-Control": "no-store"},
             )
 
-        reviewed_at = updated.reviewed_at or updated.updated_at
-        resp_model = ActionReviewResponse(
-            action_id=updated.action_id,
-            status=updated.status,
-            reviewer=updated.reviewer_sub or principal.sub,
-            policy_version=updated.policy_version,
-            effect_fingerprint=updated.effect_fingerprint,
-            reviewed_at=format_utc_timestamp(reviewed_at),
-        )
-        telemetry.record_http("/v1/actions/{action_id}/reviews", 200, "ok")
-        log_event(
-            api_logger,
-            role="api",
-            event="action.reviewed",
-            tenant=principal.tenant,
-            action_id=updated.action_id,
-            decision=req.decision,
-            status=updated.status.value,
-            policy_version=updated.policy_version,
-            effect_fingerprint=updated.effect_fingerprint,
-            status_code=200,
-            outcome="ok",
-        )
-        return JSONResponse(
-            status_code=200,
-            content=resp_model.model_dump(mode="json"),
-            headers={"Cache-Control": "no-store"},
-        )
+        return await anyio.to_thread.run_sync(_handle_review)
 
     _attach_openapi_contract(app)
     return app

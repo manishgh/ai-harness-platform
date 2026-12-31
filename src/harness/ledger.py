@@ -750,6 +750,8 @@ class Ledger:
         *,
         action_id: str | None = None,
         run_id: str | None = None,
+        since_event_id: int | None = None,
+        limit: int | None = None,
     ) -> list[AuditEventRecord]:
         """Read-only helper returning ordered audit events (never mutates ``audit_events``)."""
         clauses: list[str] = []
@@ -763,9 +765,18 @@ class Ledger:
         if run_id is not None:
             clauses.append("run_id = ?")
             params.append(_require_identifier(run_id, "run_id"))
+        if since_event_id is not None:
+            clauses.append("event_id > ?")
+            params.append(int(since_event_id))
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        query = f"SELECT {_AUDIT_COLUMNS_SQL} FROM audit_events {where_sql} ORDER BY event_id ASC"
+        limit_sql = ""
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                raise LedgerError("limit must be a positive integer")
+            limit_sql = " LIMIT ?"
+            params.append(limit)
+        query = f"SELECT {_AUDIT_COLUMNS_SQL} FROM audit_events {where_sql} ORDER BY event_id ASC{limit_sql}"
 
         with self._transaction(write=False) as cur:
             cur.execute(self._sql(query), tuple(params))

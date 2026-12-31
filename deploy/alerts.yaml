@@ -19,7 +19,7 @@ groups:
         expr: |
           (
             (
-              (sum(rate(harness_http_requests_total{status=~"5..",outcome!="policy_denied"}[1h])) or vector(0))
+              (sum(rate(harness_http_requests_total{status=~"5..",outcome!~"policy_denied|timeout"}[1h])) or vector(0))
               + (sum(rate(harness_http_request_timeouts_total{outcome!="policy_denied"}[1h])) or vector(0))
             )
             /
@@ -28,7 +28,7 @@ groups:
           and
           (
             (
-              (sum(rate(harness_http_requests_total{status=~"5..",outcome!="policy_denied"}[5m])) or vector(0))
+              (sum(rate(harness_http_requests_total{status=~"5..",outcome!~"policy_denied|timeout"}[5m])) or vector(0))
               + (sum(rate(harness_http_request_timeouts_total{outcome!="policy_denied"}[5m])) or vector(0))
             )
             /
@@ -54,7 +54,7 @@ groups:
         expr: |
           (
             (
-              (sum(rate(harness_http_requests_total{status=~"5..",outcome!="policy_denied"}[6h])) or vector(0))
+              (sum(rate(harness_http_requests_total{status=~"5..",outcome!~"policy_denied|timeout"}[6h])) or vector(0))
               + (sum(rate(harness_http_request_timeouts_total{outcome!="policy_denied"}[6h])) or vector(0))
             )
             /
@@ -63,7 +63,7 @@ groups:
           and
           (
             (
-              (sum(rate(harness_http_requests_total{status=~"5..",outcome!="policy_denied"}[30m])) or vector(0))
+              (sum(rate(harness_http_requests_total{status=~"5..",outcome!~"policy_denied|timeout"}[30m])) or vector(0))
               + (sum(rate(harness_http_request_timeouts_total{outcome!="policy_denied"}[30m])) or vector(0))
             )
             /

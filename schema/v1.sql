@@ -271,6 +271,41 @@ BEGIN
     END IF;
 
     IF TG_OP = 'UPDATE' THEN
+        -- Allow migration/owner role to perform online key rotation or retention crypto-shredding
+        -- strictly on encrypted_note (and updated_at) without disabling triggers or taking table locks.
+        IF current_user NOT IN ('harness_api', 'harness_worker')
+           AND NEW.encrypted_note IS DISTINCT FROM OLD.encrypted_note
+           AND NEW.action_id IS NOT DISTINCT FROM OLD.action_id
+           AND NEW.tenant IS NOT DISTINCT FROM OLD.tenant
+           AND NEW.idempotency_key IS NOT DISTINCT FROM OLD.idempotency_key
+           AND NEW.run_id IS NOT DISTINCT FROM OLD.run_id
+           AND NEW.action_type IS NOT DISTINCT FROM OLD.action_type
+           AND NEW.target_id IS NOT DISTINCT FROM OLD.target_id
+           AND NEW.ticket_revision IS NOT DISTINCT FROM OLD.ticket_revision
+           AND NEW.effect_fingerprint IS NOT DISTINCT FROM OLD.effect_fingerprint
+           AND NEW.actor_sub IS NOT DISTINCT FROM OLD.actor_sub
+           AND NEW.reviewer_sub IS NOT DISTINCT FROM OLD.reviewer_sub
+           AND NEW.policy_version IS NOT DISTINCT FROM OLD.policy_version
+           AND NEW.status IS NOT DISTINCT FROM OLD.status
+           AND NEW.receipt_id IS NOT DISTINCT FROM OLD.receipt_id
+           AND NEW.reason IS NOT DISTINCT FROM OLD.reason
+           AND NEW.claimed_by IS NOT DISTINCT FROM OLD.claimed_by
+           AND NEW.claimed_at IS NOT DISTINCT FROM OLD.claimed_at
+           AND NEW.reviewed_at IS NOT DISTINCT FROM OLD.reviewed_at
+           AND NEW.expires_at IS NOT DISTINCT FROM OLD.expires_at
+           AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at THEN
+            IF OLD.status IN ('done', 'rejected', 'expired', 'blocked') THEN
+                IF NEW.encrypted_note LIKE 'shredded:v1:%' THEN
+                    RETURN NEW;
+                END IF;
+            ELSIF NEW.encrypted_note LIKE 'v1:%' THEN
+                IF NEW.updated_at IS NOT DISTINCT FROM OLD.updated_at THEN
+                    NEW.updated_at := now();
+                END IF;
+                RETURN NEW;
+            END IF;
+        END IF;
+
         -- Unconditional freeze on all terminal rows (no column edits of any kind)
         IF OLD.status IN ('done', 'rejected', 'expired', 'blocked') THEN
             RAISE EXCEPTION 'action % is in terminal status % and is completely immutable',

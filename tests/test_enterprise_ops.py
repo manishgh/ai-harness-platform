@@ -161,6 +161,14 @@ def test_audit_worm_chain_tamper_detection_key_rotation_and_crypto_shred(
     )
     assert shredded == 1
 
+    # Inspecting a crypto-shredded terminal action returns redaction sentinel (never 500)
+    insp_shred = client.get(
+        f"/v1/actions/{prop['action_id']}",
+        headers={"Authorization": f"Bearer {mint_jwt(sub='reviewer-1')}"},
+    )
+    assert insp_shred.status_code == 200
+    assert insp_shred.json()["note"] == "[REDACTED: SHREDDED PER RETENTION POLICY]"
+
 
 def test_reference_boundary_adapters_and_reviewer_ui(tmp_path: Path, rsa_keys, mint_jwt, clock) -> None:
     db_file = tmp_path / "adapters.sqlite3"
@@ -241,6 +249,16 @@ def test_reference_boundary_adapters_and_reviewer_ui(tmp_path: Path, rsa_keys, m
         host, port = ui.server_address
         html_resp = httpx.get(f"http://{host}:{port}/", timeout=5.0)
         assert html_resp.status_code == 200 and "Independent Action Reviewer" in html_resp.text
+        assert "Content-Security-Policy" in html_resp.headers
+
+        # Cross-origin POST must be rejected (CSRF guard)
+        csrf_resp = httpx.post(
+            f"http://{host}:{port}/proxy/inspect",
+            json={"token": reviewer_tok, "action_id": prop["action_id"]},
+            headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+            timeout=5.0,
+        )
+        assert csrf_resp.status_code == 403
 
         insp = httpx.post(
             f"http://{host}:{port}/proxy/inspect",
@@ -283,6 +301,20 @@ def test_reference_boundary_adapters_and_reviewer_ui(tmp_path: Path, rsa_keys, m
     assert worker.process_once() == "done"
     assert len(helpdesk.posted_notes) == 1
     assert helpdesk.posted_notes[0]["target_id"] == "TICKET-42"
+
+    # Connector /status requires tenant parameter to prevent cross-tenant receipt disclosure
+    conn_tc = TestClient(connector_app)
+    assert conn_tc.get("/v1/connector/status", params={"idempotency_key": "ref-idem-42"}).status_code == 422
+    st_ok = conn_tc.get(
+        "/v1/connector/status",
+        params={"idempotency_key": "ref-idem-42", "tenant": "tenant-a"},
+    )
+    assert st_ok.status_code == 200 and st_ok.json()["status"] == "committed"
+    st_other = conn_tc.get(
+        "/v1/connector/status",
+        params={"idempotency_key": "ref-idem-42", "tenant": "tenant-b"},
+    )
+    assert st_other.status_code == 200 and st_other.json()["status"] == "not_found"
 
 
 def test_automated_load_and_dr_pitr_drills_and_deploy_yaml_validity() -> None:

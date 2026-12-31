@@ -9,15 +9,21 @@
 # Usage:
 #   docker compose up --build
 
+x-harness-image: &harness_image
+  image: ai-harness-platform:local
+  build:
+    context: .
+    args:
+      BASE_IMAGE: python:3.12-slim-bookworm
+
 services:
   bootstrap:
-    build:
-      context: .
-      args:
-        BASE_IMAGE: python:3.12-slim-bookworm
-    entrypoint: ["python", "/app/deploy/local/bootstrap_certs.py", "--out", "/bootstrap"]
+    <<: *harness_image
+    user: "0:0"
+    entrypoint: ["python", "/app/deploy/local/bootstrap_certs.py", "--out", "/bootstrap", "--data-dir", "/data"]
     volumes:
       - harness_bootstrap:/bootstrap
+      - harness_connector_data:/data
 
   postgres:
     image: postgres:16-alpine
@@ -47,10 +53,7 @@ services:
       retries: 20
 
   migrate:
-    build:
-      context: .
-      args:
-        BASE_IMAGE: python:3.12-slim-bookworm
+    <<: *harness_image
     depends_on:
       postgres:
         condition: service_healthy
@@ -63,10 +66,7 @@ services:
     command: ["migrate"]
 
   boundary-policy:
-    build:
-      context: .
-      args:
-        BASE_IMAGE: python:3.12-slim-bookworm
+    <<: *harness_image
     depends_on:
       bootstrap:
         condition: service_completed_successfully
@@ -80,12 +80,20 @@ services:
       INFERENCE_PROVIDER: mock
     volumes:
       - harness_bootstrap:/bootstrap:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import ssl, urllib.request; ctx=ssl.create_default_context(cafile='/bootstrap/ca.crt'); ctx.load_cert_chain('/bootstrap/api-client.crt','/bootstrap/api-client.key'); assert urllib.request.urlopen('https://localhost:8444/healthz', context=ctx, timeout=2).status == 200",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
   boundary-connector:
-    build:
-      context: .
-      args:
-        BASE_IMAGE: python:3.12-slim-bookworm
+    <<: *harness_image
     depends_on:
       bootstrap:
         condition: service_completed_successfully
@@ -96,27 +104,37 @@ services:
       ADAPTER_TLS_CERT_FILE: /bootstrap/connector-server.crt
       ADAPTER_TLS_KEY_FILE: /bootstrap/connector-server.key
       ADAPTER_TLS_CA_FILE: /bootstrap/ca.crt
-      CONNECTOR_RECEIPT_DB: /tmp/connector_receipts.sqlite3
+      CONNECTOR_RECEIPT_DB: /data/connector_receipts.sqlite3
       HELPDESK_BACKEND: mock
     volumes:
       - harness_bootstrap:/bootstrap:ro
+      - harness_connector_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import ssl, urllib.request; ctx=ssl.create_default_context(cafile='/bootstrap/ca.crt'); ctx.load_cert_chain('/bootstrap/worker-client.crt','/bootstrap/worker-client.key'); assert urllib.request.urlopen('https://localhost:8445/healthz', context=ctx, timeout=2).status == 200",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
   api:
-    build:
-      context: .
-      args:
-        BASE_IMAGE: python:3.12-slim-bookworm
+    <<: *harness_image
     depends_on:
       migrate:
         condition: service_completed_successfully
       boundary-policy:
-        condition: service_started
+        condition: service_healthy
     ports:
       - "8443:8443"
       - "9109:9109"
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
+        set -eu
         export JWT_TRUSTED_PUBLIC_KEYS_JSON="$(cat /bootstrap/jwks_map.json)"
         export ENCRYPTION_KEY_B64="$(cat /bootstrap/enc_key.b64)"
         exec harness api
@@ -145,20 +163,18 @@ services:
       - harness_bootstrap:/bootstrap:ro
 
   worker:
-    build:
-      context: .
-      args:
-        BASE_IMAGE: python:3.12-slim-bookworm
+    <<: *harness_image
     depends_on:
       migrate:
         condition: service_completed_successfully
       boundary-connector:
-        condition: service_started
+        condition: service_healthy
     ports:
       - "9108:9108"
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
+        set -eu
         export ENCRYPTION_KEY_B64="$(cat /bootstrap/enc_key.b64)"
         exec harness worker
     environment:
@@ -200,3 +216,4 @@ services:
 volumes:
   harness_bootstrap:
   harness_pgdata:
+  harness_connector_data:

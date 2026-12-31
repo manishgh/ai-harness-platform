@@ -9,23 +9,30 @@ Enables independent reviewers to:
 Security invariants:
   - Always requires HTTPS when communicating with the Harness API
   - Never persists Bearer tokens to disk, cookies, or browser localStorage
-  - Local Web UI binds strictly to 127.0.0.1 and sets Cache-Control: no-store
+  - Local Web UI binds strictly to 127.0.0.1, enforces Host/Origin/Sec-Fetch-Site
+    CSRF/DNS-rebinding checks, sets strict CSP, and sets Cache-Control: no-store
 """
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import getpass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import ssl
+import sys
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
 from harness.config import validate_https_url
-from harness.strict_json import loads_strict_object
+from harness.strict_json import PayloadTooLargeError, StrictJSONError, loads_strict_object
+
+INSPECT_MAX_RESPONSE_BYTES: int = 131_072
+PROXY_MAX_REQUEST_BYTES: int = 65_536
 
 REVIEWER_HTML: str = """<!doctype html>
 <html lang="en">
@@ -186,7 +193,7 @@ class ReviewerAPIClient:
             f"/v1/actions/{quote(action_id, safe='')}",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         )
-        return r.status_code, loads_strict_object(r.content)
+        return r.status_code, loads_strict_object(r.content, max_bytes=INSPECT_MAX_RESPONSE_BYTES)
 
     def review(
         self,
@@ -210,7 +217,7 @@ class ReviewerAPIClient:
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             json=payload,
         )
-        return r.status_code, loads_strict_object(r.content)
+        return r.status_code, loads_strict_object(r.content, max_bytes=INSPECT_MAX_RESPONSE_BYTES)
 
 
 class LocalReviewerUIServer:
@@ -232,23 +239,68 @@ class LocalReviewerUIServer:
         import threading
 
         api_client = self._api_client
+        outer = self
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
+            def _is_allowed_host(self) -> bool:
+                host_hdr = (self.headers.get("Host") or "").strip().lower()
+                _, bound_port = outer.server_address
+                return host_hdr in {
+                    f"127.0.0.1:{bound_port}",
+                    f"localhost:{bound_port}",
+                    "127.0.0.1",
+                    "localhost",
+                }
+
+            def _is_allowed_origin(self) -> bool:
+                sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+                    return False
+                origin = (self.headers.get("Origin") or "").strip().lower()
+                if not origin:
+                    return True
+                _, bound_port = outer.server_address
+                return origin in {
+                    f"http://127.0.0.1:{bound_port}",
+                    f"http://localhost:{bound_port}",
+                }
+
             def do_GET(self) -> None:  # noqa: N802
+                if not self._is_allowed_host():
+                    self._send(403, "application/json", b'{"error":"invalid_host"}')
+                    return
                 if self.path == "/":
                     self._send(200, "text/html; charset=utf-8", REVIEWER_HTML.encode("utf-8"))
                 else:
                     self._send(404, "application/json", b'{"error":"not_found"}')
 
             def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(min(length, 32 * 1024))
+                if not self._is_allowed_host() or not self._is_allowed_origin():
+                    self._send(403, "application/json", b'{"error":"cross_origin_forbidden"}')
+                    return
+                raw_len = self.headers.get("Content-Length", "0")
                 try:
-                    req = loads_strict_object(raw)
-                except Exception:
+                    length = int(raw_len)
+                except ValueError:
+                    self._send(400, "application/json", b'{"error":"invalid_content_length"}')
+                    return
+                if length < 0:
+                    self._send(400, "application/json", b'{"error":"invalid_content_length"}')
+                    return
+                if length > PROXY_MAX_REQUEST_BYTES:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+
+                raw = self.rfile.read(length)
+                try:
+                    req = loads_strict_object(raw, max_bytes=PROXY_MAX_REQUEST_BYTES)
+                except PayloadTooLargeError:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                except StrictJSONError:
                     self._send(400, "application/json", b'{"error":"invalid_json"}')
                     return
 
@@ -258,28 +310,38 @@ class LocalReviewerUIServer:
                     self._send(400, "application/json", b'{"error":"missing_token_or_action_id"}')
                     return
 
-                if self.path == "/proxy/inspect":
-                    status, body = api_client.inspect(action_id, token)
-                    self._send(status, "application/json", json.dumps(body).encode("utf-8"))
-                elif self.path == "/proxy/review":
-                    status, body = api_client.review(
-                        action_id=action_id,
-                        token=token,
-                        decision=str(req.get("decision", "")),
-                        effect_fingerprint=str(req.get("effect_fingerprint", "")),
-                        policy_version=str(req.get("policy_version", "")),
-                        reason=req.get("reason"),
-                    )
-                    self._send(status, "application/json", json.dumps(body).encode("utf-8"))
-                else:
-                    self._send(404, "application/json", b'{"error":"not_found"}')
+                try:
+                    if self.path == "/proxy/inspect":
+                        status, body = api_client.inspect(action_id, token)
+                        self._send(status, "application/json", json.dumps(body).encode("utf-8"))
+                    elif self.path == "/proxy/review":
+                        status, body = api_client.review(
+                            action_id=action_id,
+                            token=token,
+                            decision=str(req.get("decision", "")),
+                            effect_fingerprint=str(req.get("effect_fingerprint", "")),
+                            policy_version=str(req.get("policy_version", "")),
+                            reason=req.get("reason"),
+                        )
+                        self._send(status, "application/json", json.dumps(body).encode("utf-8"))
+                    else:
+                        self._send(404, "application/json", b'{"error":"not_found"}')
+                except (httpx.HTTPError, StrictJSONError, PayloadTooLargeError):
+                    self._send(502, "application/json", b'{"error":"upstream_harness_api_error"}')
 
             def _send(self, code: int, content_type: str, body: bytes) -> None:
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("Pragma", "no-cache")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                    "connect-src 'self'; frame-ancestors 'none'",
+                )
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -295,6 +357,18 @@ class LocalReviewerUIServer:
             self._server = None
 
 
+def _resolve_cli_token(args: argparse.Namespace) -> str:
+    if getattr(args, "token", None):
+        return str(args.token).strip()
+    env_name = getattr(args, "token_env", "HARNESS_REVIEWER_TOKEN")
+    env_val = os.environ.get(env_name, "").strip()
+    if env_val:
+        return env_val
+    if not sys.stdin.isatty():
+        return sys.stdin.read().strip()
+    return getpass.getpass("Reviewer RS256 Bearer Token: ").strip()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AI Harness Independent Reviewer CLI & Local Web UI")
     parser.add_argument("--api-url", required=True, help="HTTPS URL of Harness API")
@@ -303,12 +377,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_insp = sub.add_parser("inspect", help="Inspect a pending action proposal")
     p_insp.add_argument("--action-id", required=True)
-    p_insp.add_argument("--token", required=True)
+    p_insp.add_argument("--token", default=None, help="Bearer token (prefer --token-env or prompt)")
+    p_insp.add_argument("--token-env", default="HARNESS_REVIEWER_TOKEN")
 
     for dec in ("approve", "reject"):
         p_dec = sub.add_parser(dec, help=f"Submit a bound {dec} decision")
         p_dec.add_argument("--action-id", required=True)
-        p_dec.add_argument("--token", required=True)
+        p_dec.add_argument("--token", default=None, help="Bearer token (prefer --token-env or prompt)")
+        p_dec.add_argument("--token-env", default="HARNESS_REVIEWER_TOKEN")
         p_dec.add_argument("--fingerprint", required=True)
         p_dec.add_argument("--policy-version", required=True)
         p_dec.add_argument("--reason", default=None)
@@ -320,13 +396,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     client = ReviewerAPIClient(args.api_url, ca_file=args.ca_file)
     try:
         if args.cmd == "inspect":
-            code, body = client.inspect(args.action_id, args.token)
+            token = _resolve_cli_token(args)
+            code, body = client.inspect(args.action_id, token)
             print(json.dumps({"status_code": code, "body": body}, indent=2))
             return 0 if code == 200 else 1
         if args.cmd in ("approve", "reject"):
+            token = _resolve_cli_token(args)
             code, body = client.review(
                 action_id=args.action_id,
-                token=args.token,
+                token=token,
                 decision=args.cmd,
                 effect_fingerprint=args.fingerprint,
                 policy_version=args.policy_version,

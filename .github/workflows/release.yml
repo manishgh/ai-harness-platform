@@ -9,11 +9,10 @@ permissions:
   contents: read
   packages: write
   id-token: write
-  attestations: write
 
 jobs:
   build-sign-publish:
-    name: Build, Scan, Attest SBOM & Cosign Sign Immutable Image
+    name: Build, Scan, Push, Attest SBOM & Cosign Sign Immutable Image
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,35 +25,42 @@ jobs:
 
       - uses: sigstore/cosign-installer@v3
 
-      - name: Resolve base image digest and build immutable release image
+      - name: Resolve base image digest and build local release candidate
         id: build
         run: |
           docker pull python:3.12-slim-bookworm
           BASE_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' python:3.12-slim-bookworm)
-          IMAGE_REPO="ghcr.io/${{ github.repository_owner }}/ai-harness-platform"
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE_REPO="ghcr.io/${OWNER}/ai-harness-platform"
           IMAGE_TAG="${GITHUB_REF_NAME}"
+          LOCAL_REF="${IMAGE_REPO}:${IMAGE_TAG}"
           docker build \
             --build-arg "BASE_IMAGE=${BASE_DIGEST}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --label "org.opencontainers.image.version=${IMAGE_TAG}" \
-            -t "${IMAGE_REPO}:${IMAGE_TAG}" .
-          docker push "${IMAGE_REPO}:${IMAGE_TAG}"
-          IMAGE_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE_REPO}:${IMAGE_TAG}")
-          echo "image_digest=${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
+            -t "${LOCAL_REF}" .
+          echo "local_ref=${LOCAL_REF}" >> "$GITHUB_OUTPUT"
 
-      - name: Vulnerability gate with Trivy (HIGH/CRITICAL fail closed)
-        uses: aquasecurity/trivy-action@0.28.0
+      - name: Vulnerability gate with Trivy BEFORE publishing (HIGH/CRITICAL fail closed)
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: ${{ steps.build.outputs.image_digest }}
+          image-ref: ${{ steps.build.outputs.local_ref }}
           format: table
           exit-code: "1"
           ignore-unfixed: true
           severity: HIGH,CRITICAL
 
+      - name: Push verified image and record immutable digest
+        id: push
+        run: |
+          docker push "${{ steps.build.outputs.local_ref }}"
+          IMAGE_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${{ steps.build.outputs.local_ref }}")
+          echo "image_digest=${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
+
       - name: Generate SPDX SBOM
         uses: anchore/sbom-action@v0
         with:
-          image: ${{ steps.build.outputs.image_digest }}
+          image: ${{ steps.push.outputs.image_digest }}
           format: spdx-json
           output-file: release-sbom.spdx.json
 
@@ -62,11 +68,11 @@ jobs:
         env:
           COSIGN_YES: "true"
         run: |
-          cosign sign "${{ steps.build.outputs.image_digest }}"
-          cosign attest --predicate release-sbom.spdx.json --type spdxjson "${{ steps.build.outputs.image_digest }}"
+          cosign sign "${{ steps.push.outputs.image_digest }}"
+          cosign attest --predicate release-sbom.spdx.json --type spdxjson "${{ steps.push.outputs.image_digest }}"
 
       - name: Record release digest artifact
-        run: echo "${{ steps.build.outputs.image_digest }}" > release-image-digest.txt
+        run: echo "${{ steps.push.outputs.image_digest }}" > release-image-digest.txt
 
       - uses: actions/upload-artifact@v4
         with:

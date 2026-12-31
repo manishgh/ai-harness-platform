@@ -1,3 +1,4 @@
+{{- include "ai-harness.validate" . -}}
 {{- range $role := list "api" "worker" "migration" }}
 ---
 apiVersion: v1
@@ -30,6 +31,7 @@ data:
   POSTGRES_PORT: {{ .Values.postgres.port | quote }}
   POSTGRES_DB: {{ .Values.postgres.db | quote }}
   POSTGRES_SSLMODE: {{ .Values.postgres.sslmode | quote }}
+  POSTGRES_REQUIRE_TLS: "true"
   POSTGRES_CONNECT_TIMEOUT: {{ .Values.postgres.connectTimeoutSeconds | quote }}
   POSTGRES_STATEMENT_TIMEOUT_MS: {{ .Values.postgres.statementTimeoutMs | quote }}
   POSTGRES_LOCK_TIMEOUT_MS: {{ .Values.postgres.lockTimeoutMs | quote }}
@@ -37,6 +39,11 @@ data:
   POSTGRES_POOL_MIN_SIZE: {{ .Values.postgres.poolMinSize | quote }}
   POSTGRES_POOL_MAX_SIZE: {{ .Values.postgres.poolMaxSize | quote }}
   PGSSLROOTCERT: "/etc/harness/db-ca/ca.crt"
+  MTLS_CA_FILE: "/etc/harness/tls/ca.crt"
+  MTLS_CERT_FILE: "/etc/harness/tls/tls.crt"
+  MTLS_KEY_FILE: "/etc/harness/tls/tls.key"
+  API_TLS_CERT_FILE: "/etc/harness/tls/server.crt"
+  API_TLS_KEY_FILE: "/etc/harness/tls/server.key"
   API_BIND_HOST: "0.0.0.0"
   API_BIND_PORT: {{ .Values.api.port | quote }}
   API_METRICS_HOST: "0.0.0.0"
@@ -54,6 +61,38 @@ metadata:
 spec:
   podSelector: {}
   policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: harness-migration-netpol
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: migration
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        {{- range .Values.network.databaseCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.postgres.port }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -114,7 +153,11 @@ spec:
         {{- end }}
       ports:
         - protocol: TCP
-          port: 443
+          port: {{ .Values.endpoints.policyPort | default 443 }}
+        {{- if ne (int (.Values.endpoints.inferencePort | default 443)) (int (.Values.endpoints.policyPort | default 443)) }}
+        - protocol: TCP
+          port: {{ .Values.endpoints.inferencePort | default 443 }}
+        {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -165,4 +208,4 @@ spec:
         {{- end }}
       ports:
         - protocol: TCP
-          port: 443
+          port: {{ .Values.endpoints.connectorPort | default 443 }}

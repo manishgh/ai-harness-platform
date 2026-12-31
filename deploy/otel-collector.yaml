@@ -2,8 +2,9 @@
 #
 # Enforces defense-in-depth telemetry hygiene at the collector boundary:
 #   - Allowlists strictly bounded operational attributes only
-#   - Redacts Bearer tokens, compact JWTs, prompts, raw helpdesk notes,
-#     and LLM output fields even if an upstream caller or proxy injects them
+#   - Redacts Bearer tokens, compact JWTs, PEM keys, prompts, raw helpdesk notes,
+#     and LLM output fields across span/log attributes AND raw log bodies
+#   - Strips unexpected sensitive labels from metrics as well
 #   - Never retains raw tool inputs or secrets in traces, metrics, or logs
 
 receivers:
@@ -41,8 +42,20 @@ processors:
     blocked_values:
       - "Bearer\\s+[A-Za-z0-9._~+/=-]+"
       - "eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}"
-      - "(?i)(prompt|internal_note|authorization|api_key|secret_key|password)\\s*[:=]\\s*[^\\s,;]+"
+      - "PRIVATE KEY-----"
+      - "(?i)(prompt|note|internal_note|output|authorization|api_key|secret_key|password)\\s*[:=]\\s*[^\\s,;]+"
     summary: info
+
+  # Scrub raw log bodies (including JSON-quoted sensitive keys and credentials)
+  transform/redact_log_body:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - replace_pattern(body, "Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]")
+          - replace_pattern(body, "eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", "[REDACTED_JWT]")
+          - replace_pattern(body, "-----BEGIN[^-]+PRIVATE KEY-----[\\s\\S]*?-----END[^-]+PRIVATE KEY-----", "[REDACTED_PRIVATE_KEY]")
+          - replace_pattern(body, "(?i)(\"(?:prompt|note|internal_note|output|authorization|api_key|secret_key|password|token)\"\\s*:\\s*)\"[^\"]*\"", "$$1\"[REDACTED]\"")
 
   # Explicitly delete any accidentally attached sensitive headers or body attributes
   attributes/strip_sensitive:
@@ -63,6 +76,17 @@ processors:
         action: delete
       - key: gen_ai.completion
         action: delete
+
+  transform/strip_metric_attrs:
+    error_mode: ignore
+    metric_statements:
+      - context: datapoint
+        statements:
+          - delete_key(attributes, "prompt")
+          - delete_key(attributes, "note")
+          - delete_key(attributes, "output")
+          - delete_key(attributes, "authorization")
+          - delete_key(attributes, "token")
 
   batch:
     send_batch_size: 512
@@ -92,9 +116,9 @@ service:
       exporters: [debug]
     logs:
       receivers: [otlp]
-      processors: [memory_limiter, attributes/strip_sensitive, redaction, batch]
+      processors: [memory_limiter, attributes/strip_sensitive, redaction, transform/redact_log_body, batch]
       exporters: [debug]
     metrics:
       receivers: [otlp]
-      processors: [memory_limiter, batch]
+      processors: [memory_limiter, transform/strip_metric_attrs, batch]
       exporters: [debug]

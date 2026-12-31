@@ -42,11 +42,14 @@ class TransportError(Exception):
         message: str,
         retryable: bool = False,
         status_code: int | None = None,
+        *,
+        is_timeout: bool = False,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.retryable = retryable
         self.status_code = status_code
+        self.is_timeout = is_timeout
 
 
 def _contains_ssl_error(exc: BaseException) -> bool:
@@ -283,6 +286,7 @@ class StrictMTLSClient:
                 "Upstream HTTPS request timed out",
                 retryable=True,
                 status_code=None,
+                is_timeout=True,
             ) from exc
         except httpx.TooManyRedirects as exc:
             raise TransportError(

@@ -1,0 +1,48 @@
+# Release 1 Six-Owner Code Ownership Mapping (see docs/runbook.md Stage Promotion Gates)
+# Replace placeholder GitHub teams with your organization's actual team handles.
+
+# Platform Owner — build definition, supply chain, CI/CD, packaging
+/Dockerfile                         @platform-engineering
+/pyproject.toml                     @platform-engineering
+/requirements.lock.in               @platform-engineering
+/.github/workflows/                 @platform-engineering
+
+# Security Owner — JWT auth, envelope crypto, strict JSON, mTLS transport, OPA policy
+/src/harness/auth.py                @security-engineering
+/src/harness/crypto.py              @security-engineering
+/src/harness/strict_json.py         @security-engineering
+/src/harness/transport.py           @security-engineering
+/deploy/opa/                        @security-engineering
+/SECURITY.md                        @security-engineering
+
+# Database Owner — transactional ledger, schema v1, grants, migrations, WORM audit & key rotation
+/schema/                            @database-engineering
+/src/harness/ledger.py              @database-engineering
+/src/harness/migrate.py             @database-engineering
+/src/harness/audit_ops.py           @database-engineering
+/tests/test_postgres_integration.py @database-engineering
+
+# Operations Owner — Kubernetes renderer, Helm, Kustomize, Compose, OTel, Grafana
+/src/harness/deploy_render.py       @operations-engineering
+/deploy/site.example.yaml           @operations-engineering
+/deploy/helm/                       @operations-engineering
+/deploy/kustomize/                  @operations-engineering
+/deploy/local/                      @operations-engineering
+/deploy/otel-collector.yaml         @operations-engineering
+/deploy/grafana/                    @operations-engineering
+/docker-compose.yml                 @operations-engineering
+
+# Application Owner — API routes, boundary adapters, Reviewer UX, OpenAPI contract, multi-language SDKs
+/src/harness/api.py                 @application-engineering
+/src/harness/models.py              @application-engineering
+/src/harness/adapters/              @application-engineering
+/src/harness/reviewer.py            @application-engineering
+/docs/openapi.json                  @application-engineering
+/docs/integration.md                @application-engineering
+/sdks/                              @application-engineering
+
+# Reliability Owner — worker dispatch/recovery, alert rules, runbook, load & DR PITR drills
+/src/harness/worker.py              @reliability-engineering
+/deploy/alerts.yaml                 @reliability-engineering
+/docs/runbook.md                    @reliability-engineering
+/scripts/                           @reliability-engineering
